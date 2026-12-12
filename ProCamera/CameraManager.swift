@@ -728,17 +728,11 @@ final class CameraManager: NSObject, ObservableObject {
                 self.applyConnectionOrientation()
             } else {
                 self.restoreDefaultFormat()
-                self.refreshManualRanges()
                 // format 已恢复，RAW/LivePhoto 可用性与 maxPhotoDimensions 按新 format 刷新
                 self.refreshCaptureCapabilities()
                 self.applyConnectionOrientation()
                 if self.controlMode == .pro {
                     self.applyManualExposure(iso: self.manualISO, shutter: self.shutterSeconds)
-                    if self.manualFocusSupported {
-                        self.applyManualFocus(position: self.focusPosition)
-                    }
-                    self.applyWhiteBalance(temperature: self.wbTemperature,
-                                           tint: self.wbTint, quiet: true)
                 }
             }
             self.refreshDiagnostics()
@@ -755,10 +749,7 @@ final class CameraManager: NSObject, ObservableObject {
            device.activeFormat !== format {
             if (try? device.lockForConfiguration()) != nil {
                 device.activeFormat = format
-                // 照片模式回广色域 P3（进过录像模式不降格为 sRGB）
-                if format.supportedColorSpaces.contains(.P3_D65) {
-                    device.activeColorSpace = .P3_D65
-                } else if format.supportedColorSpaces.contains(.sRGB) {
+                if format.supportedColorSpaces.contains(.sRGB) {
                     device.activeColorSpace = .sRGB
                 }
                 // 帧时长必须落在 format 支持范围内，越界会抛 NSException，先 clamp 再下发
@@ -810,10 +801,6 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func setCreativeMode(_ newMode: CreativeMode) {
-        if isStacking || isRecording || recordingTransition {
-            warn("拍摄进行中，暂不能切换创意模式。")
-            return
-        }
         if isTimelapse && newMode != .timelapse { finishTimelapse() }
         publish { self.creativeMode = newMode }
     }
@@ -847,14 +834,8 @@ final class CameraManager: NSObject, ObservableObject {
             fail("当前镜头不支持手动曝光。")
             return
         }
-        // 最后一道防线：以当前 activeFormat 实时范围 clamp（缓存范围在
-        // format 变更后可能过期，越界 setExposureModeCustom 会抛异常崩溃）
-        let format = device.activeFormat
-        let clampedISO = min(max(iso, format.minISO), format.maxISO)
-        let minShutter = CMTimeGetSeconds(format.minExposureDuration)
-        let maxShutter = CMTimeGetSeconds(format.maxExposureDuration)
-        let clampedShutter = (minShutter > 0 && maxShutter > minShutter)
-            ? min(max(shutter, minShutter), maxShutter) : shutter
+        let clampedISO = min(max(iso, isoRange.lowerBound), isoRange.upperBound)
+        let clampedShutter = min(max(shutter, shutterRange.lowerBound), shutterRange.upperBound)
         guard (try? device.lockForConfiguration()) != nil else {
             fail("无法锁定设备配置，手动曝光未下发。")
             return
@@ -977,12 +958,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.fail("当前镜头不支持锁定对焦。")
                     self.publish { self.afLocked = false }
                 }
-            } else if self.controlMode == .pro, self.manualFocusSupported {
-                device.unlockForConfiguration()
-                // Pro 解锁 AF 回到滑杆镜片位置，不跳连续自动
-                self.applyManualFocus(position: self.focusPosition)
-                return
             } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                // 解锁 AF 恢复连续自动对焦（Pro 下拖对焦滑杆可再手动锁定）
                 device.focusMode = .continuousAutoFocus
             }
             device.unlockForConfiguration()
@@ -1005,12 +982,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.fail("当前镜头不支持锁定白平衡。")
                     self.publish { self.awbLocked = false }
                 }
-            } else if self.controlMode == .pro {
-                device.unlockForConfiguration()
-                self.applyWhiteBalance(temperature: self.wbTemperature,
-                                       tint: self.wbTint, quiet: true)
-                return
             } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                // 解锁 AWB 恢复连续自动白平衡（Pro 下改色温滑杆可再手动锁定）
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
             device.unlockForConfiguration()
@@ -1027,14 +1000,14 @@ final class CameraManager: NSObject, ObservableObject {
             if device.isFocusPointOfInterestSupported {
                 device.focusPointOfInterest = devicePoint
                 // Pro 模式只更新测光/对焦点，不动手动对焦与曝光模式（保留锁定）
-                if !isPro, device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
+                if !isPro, device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
                 }
             }
             if device.isExposurePointOfInterestSupported {
                 device.exposurePointOfInterest = devicePoint
-                if !isPro, device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
+                if !isPro, device.isExposureModeSupported(.autoExpose) {
+                    device.exposureMode = .autoExpose
                 }
             }
             device.unlockForConfiguration()
@@ -1055,7 +1028,7 @@ final class CameraManager: NSObject, ObservableObject {
     func setZoom(_ factor: CGFloat) {
         guard let device = currentDevice else { return }
         let maxZoom = min(device.maxAvailableVideoZoomFactor, 10)
-        let clamped = min(max(factor, max(device.minAvailableVideoZoomFactor, 1)), maxZoom)
+        let clamped = min(max(factor, 1), maxZoom)
         publish { self.zoomFactor = clamped }
         sessionQueue.async {
             guard (try? device.lockForConfiguration()) != nil else { return }
@@ -1071,19 +1044,10 @@ final class CameraManager: NSObject, ObservableObject {
         publish { self.photoFormat = format }
         if format != .heif && !rawAvailable {
             fail("当前镜头不支持 RAW 拍摄，将按 HEIF 保存。")
-        } else if format != .heif, filter != .none || customLUT != nil {
-            warn("RAW 拍摄不套滤镜（保 DNG 原始数据），预览滤镜仅供参考。")
         }
     }
 
     func setLivePhoto(_ enabled: Bool) {
-        if isRecording || recordingTransition || isStacking {
-            warn("拍摄进行中，暂不能切换 LivePhoto。")
-            return
-        }
-        if enabled, filter != .none || customLUT != nil {
-            warn("LivePhoto 不套滤镜（保配对标识），预览滤镜仅供参考。")
-        }
         publish { self.livePhotoEnabled = enabled }
         guard enabled else {
             sessionQueue.async { [weak self] in
@@ -1104,8 +1068,6 @@ final class CameraManager: NSObject, ObservableObject {
                 self.warn("麦克风未授权，LivePhoto 影片将无声。")
             }
             self.sessionQueue.async {
-                // 权限询问期间用户可能已关掉开关：复查，不覆盖后续操作
-                guard self.livePhotoEnabled else { return }
                 guard self.photoOutput.isLivePhotoCaptureSupported else {
                     self.fail("当前镜头/模式不支持 LivePhoto。")
                     self.publish { self.livePhotoEnabled = false }
@@ -1142,7 +1104,6 @@ final class CameraManager: NSObject, ObservableObject {
                 let luts = FilterEngine.availableLUTs()
                 self.publish {
                     self.availableLUTs = luts
-                    self.filter = .none
                     self.customLUT = lut
                 }
             } else {
@@ -1223,28 +1184,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         device.unlockForConfiguration()
         session.commitConfiguration()
-        appliedVideoSpec = spec
-        refreshManualRanges()
-        if controlMode == .pro {
-            applyManualExposure(iso: manualISO, shutter: shutterSeconds)
-        }
         applyConnectionOrientation()
-    }
-
-    /// format 变更后按新 activeFormat 刷新手动范围并 clamp 已发布手动值
-    private func refreshManualRanges() {
-        guard let device = currentDevice else { return }
-        let format = device.activeFormat
-        let isoLo = format.minISO, isoHi = format.maxISO
-        let shutterLo = CMTimeGetSeconds(format.minExposureDuration)
-        let shutterHi = CMTimeGetSeconds(format.maxExposureDuration)
-        guard isoHi > isoLo, isoLo > 0, shutterHi > shutterLo, shutterLo > 0 else { return }
-        publish {
-            self.isoRange = isoLo...isoHi
-            self.shutterRange = shutterLo...shutterHi
-            self.manualISO = min(max(self.manualISO, isoLo), isoHi)
-            self.shutterSeconds = min(max(self.shutterSeconds, shutterLo), shutterHi)
-        }
     }
 
     func setStabilization(_ option: StabilizationOption) {

@@ -3,6 +3,20 @@ import UniformTypeIdentifiers
 
 /// 主界面 —— 对应 Android 版 ui 层（MainActivity + CameraViewModel）：
 /// 只认 CameraManager 发布的接口与状态，不直接碰 AVCaptureSession 细节。
+///
+/// 布局（2.0 build 6，照 iOS 原生相机 / Halide 重做）：
+/// - 根 GeometryReader 本身 ignoresSafeArea，geo.size 就是整屏尺寸，
+///   预览与所有叠加图都显式 frame 到整屏宽高并 clipped——
+///   不再让 scaledToFill 的叠加图把 ZStack 撑出屏幕（build 5 右侧被切、
+///   上下黑边的根因），控件层只用 geo.safeAreaInsets 留边。
+/// - 控件全部小尺寸写死 pt + 固定字号 .system(size:)，并锁
+///   dynamicTypeSize(.medium)，不受系统大字体放大。
+/// - 不用系统 Picker/Slider/Toggle/Stepper（原生尺寸大、滑杆头巨型），
+///   全部自绘小胶囊 / 细滑杆（轨道 4pt、滑块头 16pt）。
+/// - 竖屏自上而下：顶部小图标行 → (设置面板) → (Pro 面板) → EV 细条 →
+///   镜头小胶囊 → 模式小字横滚（选中黄色）→ 快门行。面板在快门行上方
+///   收放，展开不遮快门；所有悬浮层宽度 = 屏宽 - 24，左右各留 12。
+/// - 横屏：左侧控制列 + 右侧快门列（快门靠右居中），同样不溢出。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var showGallery = false
@@ -11,33 +25,24 @@ struct ContentView: View {
     @State private var pinchBase: CGFloat = 1
 
     var body: some View {
-        // 布局（2.0 build 5）：取景全屏铺满（aspectFill + ignoresSafeArea），
-        // 所有控件悬浮在画面上，不占布局高度、不再把预览压成一条。
-        // 竖屏：顶部悬浮胶囊 + 监看开关；底部默认只露快门行，
-        // 照片/录像与创意/格式/滤镜/Pro 面板收进半透明抽屉，点「设置」或上滑展开。
-        // 横屏：同样全屏，设置面板靠右半透明悬浮。
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             ZStack {
-                Color.black.ignoresSafeArea()
-                previewArea
-                    .ignoresSafeArea()
-
+                Color.black
+                previewArea(size: geo.size)
                 if landscape {
-                    landscapeOverlay
+                    landscapeOverlay(size: geo.size, insets: geo.safeAreaInsets)
                 } else {
-                    portraitOverlay
+                    portraitOverlay(size: geo.size, insets: geo.safeAreaInsets)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
             .onAppear { camera.setInterfaceLandscape(landscape) }
             .onChange(of: landscape) { camera.setInterfaceLandscape($0) }
         }
-        .onChange(of: camera.controlMode) { mode in
-            // 切到 Pro 自动展开抽屉露出手动面板；切回自动收起
-            withAnimation(.easeInOut(duration: 0.25)) {
-                showSettings = mode == .pro
-            }
-        }
+        .ignoresSafeArea()
+        .dynamicTypeSize(.medium)
         .preferredColorScheme(.dark)
         .onAppear { camera.start() }
         .onChange(of: camera.currentLensID) { _ in pinchBase = 1 }
@@ -63,444 +68,340 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 预览区：画面 + 监看辅助（直方图 / 斑马纹 / 对焦峰值 / 镜头 / EV 横条）
+    // MARK: - 预览区：显式整屏 frame，叠加图同样钉死尺寸，绝不撑大布局
 
-    private var previewArea: some View {
+    private func previewArea(size: CGSize) -> some View {
         ZStack {
             CameraPreview(session: camera.session,
                           orientation: camera.captureOrientation) { point in
                 camera.focusAndExpose(at: point)
             }
+            .frame(width: size.width, height: size.height)
             .gesture(pinchGesture)
 
-            // 滤镜预览覆盖实时预览；zebra / peaking 半透明叠加
             if let filtered = camera.filteredPreview {
-                OverlayImageView(image: filtered, opacity: 1)
+                OverlayImageView(image: filtered, opacity: 1, size: size)
             }
             if camera.showZebra, let zebra = camera.zebraImage {
-                OverlayImageView(image: zebra, opacity: 0.55)
+                OverlayImageView(image: zebra, opacity: 0.55, size: size)
             }
             if camera.showPeaking, let peaking = camera.peakingImage {
-                OverlayImageView(image: peaking, opacity: 0.8)
+                OverlayImageView(image: peaking, opacity: 0.8, size: size)
             }
-
             if camera.showGrid {
                 GridOverlay()
+                    .frame(width: size.width, height: size.height)
                     .allowsHitTesting(false)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: size.width, height: size.height)
         .clipped()
     }
 
-    // MARK: - 悬浮层：竖屏（顶胶囊 / 监看 / 镜头+EV / 抽屉 / 快门行）
+    // MARK: - 竖屏悬浮层
 
-    private var portraitOverlay: some View {
-        VStack(spacing: 8) {
-            topBar
-            monitorRow
+    private func portraitOverlay(size: CGSize, insets: EdgeInsets) -> some View {
+        let contentWidth = size.width - 24
+        return VStack(spacing: 8) {
+            topRow(width: contentWidth)
             statusBanner
-            Spacer(minLength: 4)
-            lensRow
-            if camera.controlMode == .auto {
-                evRow
+            if camera.showHistogram {
+                HStack {
+                    HistogramView(bins: camera.histogram)
+                    Spacer(minLength: 0)
+                }
+                .frame(width: contentWidth)
             }
+            Spacer(minLength: 0)
             if showSettings {
-                drawerPanel(maxHeight: camera.controlMode == .pro ? 340 : 220)
+                settingsPanel(width: contentWidth, maxContentHeight: 168)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            drawerHandle
-            bottomBar
+            if camera.controlMode == .pro {
+                proPanel(width: contentWidth)
+            }
+            if camera.controlMode == .auto {
+                evRow(width: contentWidth)
+            }
+            lensRow
+            modeRow(width: contentWidth)
+            shutterRow(width: contentWidth)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 12)
+        .padding(.top, insets.top + 6)
+        .padding(.bottom, insets.bottom + 8)
+        .frame(width: size.width, height: size.height)
     }
 
-    // MARK: - 悬浮层：横屏（右侧半透明面板，预览仍全屏）
+    // MARK: - 横屏悬浮层：左控制列 + 右快门列
 
-    private var landscapeOverlay: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 8) {
-                monitorRow
+    private func landscapeOverlay(size: CGSize, insets: EdgeInsets) -> some View {
+        let shutterColumnWidth: CGFloat = 86
+        let leftWidth = size.width - insets.leading - insets.trailing
+            - 12 - 8 - shutterColumnWidth - 8
+        return HStack(alignment: .center, spacing: 8) {
+            VStack(spacing: 4) {
+                topRow(width: leftWidth)
                 statusBanner
-                Spacer(minLength: 4)
-                lensRow
-                if camera.controlMode == .auto {
-                    evRow
-                        .frame(maxWidth: 320)
-                }
-            }
-            Spacer(minLength: 4)
-            VStack(spacing: 8) {
-                topBar
-                if showSettings {
-                    drawerPanel(maxHeight: nil)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
-                drawerHandle
-                bottomBar
-            }
-            .frame(width: 300)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-    }
-
-    /// 直方图（左）+ 监看开关（右），半透明小尺寸悬浮在画面上部。
-    private var monitorRow: some View {
-        HStack(alignment: .top, spacing: 8) {
-            if camera.showHistogram {
-                HistogramView(bins: camera.histogram)
-            }
-            Spacer()
-            monitorToggles
-        }
-    }
-
-    /// 抽屉把手：点按或上滑展开设置，下滑收起。默认收起只露快门行。
-    private var drawerHandle: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.25)) { showSettings.toggle() }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: showSettings ? "chevron.down" : "slider.horizontal.3")
-                    .font(.caption.bold())
-                Text(showSettings ? "收起" : "设置")
-                    .font(.caption.bold())
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.45))
-            .clipShape(Capsule())
-        }
-        .gesture(
-            DragGesture(minimumDistance: 12)
-                .onEnded { value in
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        if value.translation.height < -12 { showSettings = true }
-                        if value.translation.height > 12 { showSettings = false }
+                if camera.showHistogram {
+                    HStack {
+                        HistogramView(bins: camera.histogram)
+                        Spacer(minLength: 0)
                     }
+                    .frame(width: leftWidth)
                 }
-        )
-    }
+                Spacer(minLength: 0)
+                if showSettings {
+                    settingsPanel(width: leftWidth, maxContentHeight: 76)
+                        .transition(.opacity)
+                }
+                if camera.controlMode == .pro {
+                    proPanel(width: leftWidth, compact: true)
+                }
+                if camera.controlMode == .auto {
+                    evRow(width: leftWidth)
+                }
+                // 横屏高度有限：展开设置时暂隐镜头/模式行，防上下溢出
+                if !showSettings {
+                    lensRow
+                    modeRow(width: leftWidth)
+                }
+            }
+            .frame(width: leftWidth)
 
-    /// 半透明设置抽屉：照片/录像 + 创意/格式/视频规格/Pro 面板/滤镜。
-    private func drawerPanel(maxHeight: CGFloat?) -> some View {
-        VStack(spacing: 8) {
-            captureModePicker
-            controlsScroll(maxHeight: maxHeight)
+            VStack(spacing: 18) {
+                thumbnail
+                shutterButton
+                flipButton
+            }
+            .frame(width: shutterColumnWidth)
         }
-        .padding(12)
-        .background(.ultraThinMaterial)
-        .background(Color.black.opacity(0.45))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .padding(.leading, insets.leading + 12)
+        .padding(.trailing, insets.trailing + 8)
+        .padding(.top, insets.top + 6)
+        .padding(.bottom, insets.bottom + 6)
+        .frame(width: size.width, height: size.height)
     }
 
-    /// 监看开关悬浮在预览右上角：直方图 / 斑马纹 Z / 对焦峰值。
-    private var monitorToggles: some View {
+    // MARK: - 顶部小图标行：自动/Pro 小胶囊 + 闪光/网格/监看/设置（30pt 圆钮）
+
+    private func topRow(width: CGFloat) -> some View {
         HStack(spacing: 6) {
-            overlayToggle(systemImage: "chart.bar", isOn: camera.showHistogram) {
+            controlModeCapsule
+            Spacer(minLength: 4)
+            if camera.hasFlash && camera.mode == .photo {
+                iconButton(systemImage: camera.flash.iconName,
+                           isOn: camera.flash != .off) {
+                    camera.flash = camera.flash.next
+                }
+            }
+            iconButton(systemImage: "grid", isOn: camera.showGrid) {
+                camera.showGrid.toggle()
+            }
+            iconButton(systemImage: "chart.bar", isOn: camera.showHistogram) {
                 camera.showHistogram.toggle()
             }
-            overlayToggle(text: "Z", isOn: camera.showZebra) {
+            iconButton(text: "Z", isOn: camera.showZebra) {
                 camera.showZebra.toggle()
             }
-            overlayToggle(systemImage: "scope", isOn: camera.showPeaking) {
+            iconButton(systemImage: "scope", isOn: camera.showPeaking) {
                 camera.showPeaking.toggle()
             }
+            iconButton(systemImage: "slider.horizontal.3", isOn: showSettings) {
+                withAnimation(.easeInOut(duration: 0.22)) { showSettings.toggle() }
+            }
         }
+        .frame(width: width, height: 30)
     }
 
-    // MARK: - 顶部悬浮胶囊：自动/Pro + 闪光灯 / 网格（不占布局高度）
-
-    private var topBar: some View {
-        HStack(spacing: 4) {
-            controlModePicker
-            Spacer()
-            if camera.hasFlash && camera.mode == .photo {
+    private var controlModeCapsule: some View {
+        HStack(spacing: 0) {
+            ForEach(ControlMode.allCases) { mode in
                 Button {
-                    camera.flash = camera.flash.next
+                    camera.setControlMode(mode)
                 } label: {
-                    Image(systemName: camera.flash.iconName)
-                        .font(.body)
-                        .frame(width: 34, height: 34)
+                    Text(mode.label)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .frame(width: 46, height: 28)
+                        .background(camera.controlMode == mode
+                                    ? Color.yellow : Color.clear)
+                        .foregroundColor(camera.controlMode == mode
+                                         ? .black : .white)
+                        .clipShape(Capsule())
                 }
             }
-            Button {
-                camera.showGrid.toggle()
-            } label: {
-                Image(systemName: "grid")
-                    .font(.body)
-                    .frame(width: 34, height: 34)
-                    .foregroundColor(camera.showGrid ? .yellow : .white.opacity(0.6))
-            }
         }
-        .foregroundColor(.white)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.45))
+        .padding(2)
+        .background(Color.black.opacity(0.4))
         .clipShape(Capsule())
+        .frame(height: 32)
     }
 
-    private func overlayToggle(systemImage: String? = nil, text: String? = nil,
-                               isOn: Bool, action: @escaping () -> Void) -> some View {
+    private func iconButton(systemImage: String? = nil, text: String? = nil,
+                            isOn: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Group {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.body)
+                        .font(.system(size: 15, weight: .medium))
                 } else {
                     Text(text ?? "")
-                        .font(.body.bold())
+                        .font(.system(size: 14, weight: .bold))
                 }
             }
-            .frame(width: 34, height: 34)
-            .background(Circle().fill(isOn ? Color.yellow : Color.black.opacity(0.45)))
+            .frame(width: 30, height: 30)
+            .background(Circle().fill(isOn ? Color.yellow
+                                           : Color.black.opacity(0.4)))
             .foregroundColor(isOn ? .black : .white)
         }
     }
 
-    // MARK: - 顶部横幅：堆栈合成 / 间隔拍摄进度
+    // MARK: - 状态横幅：堆栈合成 / 间隔拍摄进度
 
     @ViewBuilder
     private var statusBanner: some View {
         if camera.isStacking {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 ProgressView()
+                    .controlSize(.small)
                     .accentColor(.yellow)
                 Text(camera.stackProgress ?? "合成中…")
-                    .font(.caption.bold())
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
-                    .fixedSize()
+                    .lineLimit(1)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(height: 28)
             .background(Color.black.opacity(0.5))
             .clipShape(Capsule())
         } else if camera.isTimelapse {
             Text("间隔拍摄中 · 已拍 \(camera.timelapseCount) 张")
-                .font(.caption.bold())
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(.white)
+                .lineLimit(1)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(height: 28)
                 .background(Color.black.opacity(0.5))
                 .clipShape(Capsule())
         }
     }
 
-    /// 拍摄设置行（创意/格式/视频规格/Pro 面板/滤镜）收在半透明抽屉里滚动；
-    /// 横屏侧栏时 maxHeight 传 nil 占满剩余高度。
-    private func controlsScroll(maxHeight: CGFloat?) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 8) {
+    // MARK: - 次级设置面板：格式/Live/滤镜/视频规格/防抖/导入 LUT
+    // 宽度显式 = 传入宽度（屏宽-24），在快门行上方收放，不遮快门。
+
+    private func settingsPanel(width: CGFloat, maxContentHeight: CGFloat) -> some View {
+        let innerWidth = width - 20
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 8) {
                 if camera.mode == .photo {
-                    creativeRow
                     if camera.creativeMode == .timelapse {
-                        timelapseRow
+                        timelapseRow(width: innerWidth)
                     }
-                    formatRow
+                    formatRow(width: innerWidth)
                 } else {
-                    videoRow
+                    videoRows(width: innerWidth)
                 }
-                if camera.controlMode == .pro {
-                    proPanel
-                }
-                filterRow
+                filterRow(width: innerWidth)
             }
-            .padding(.vertical, 4)
+            .frame(width: innerWidth)
+            .padding(.vertical, 2)
         }
-        .fixedSize(horizontal: false, vertical: maxHeight != nil)
-        .frame(maxHeight: maxHeight)
+        .frame(width: innerWidth)
+        .frame(maxHeight: maxContentHeight)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - 通用 chip
+    // MARK: - 通用小 chip（高 30、字 13）与横滚行（宽度钉死）
 
     private func chip(_ title: String, selected: Bool, disabled: Bool = false,
                       action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.bold())
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 11)
-                .padding(.vertical, 7)
+                .frame(height: 30)
                 .background(selected ? Color.yellow : Color.white.opacity(0.14))
                 .foregroundColor(selected ? .black : .white)
                 .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(selected ? 0 : 0.35), lineWidth: 1))
+                .overlay(Capsule().stroke(
+                    Color.white.opacity(selected ? 0 : 0.35), lineWidth: 1))
                 .opacity(disabled ? 0.35 : 1)
         }
         .disabled(disabled)
     }
 
-    private func chipScroll<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func chipScroll<Content: View>(width: CGFloat,
+                                           @ViewBuilder content: () -> Content) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 content()
             }
-            .padding(.leading, 2)
-            .padding(.trailing, 16)
+            .padding(.horizontal, 1)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: width, height: 32)
     }
 
-    // MARK: - 镜头切换（只有硬件真的有多颗后置镜头时才出现）
+    // MARK: - 照片格式 / Live Photo（Live 用 chip 开关，不用巨型 Toggle）
 
-    @ViewBuilder
-    private var lensRow: some View {
-        if !camera.isFront, let cap = camera.capability, cap.backLenses.count > 1 {
-            HStack(spacing: 10) {
-                ForEach(cap.backLenses) { lens in
-                    Button {
-                        camera.selectLens(lens)
-                    } label: {
-                        Text(lens.label)
-                            .font(.caption.bold())
-                            .frame(width: 36, height: 36)
-                            .background(
-                                Circle().fill(
-                                    camera.currentLensID == lens.id
-                                        ? Color.yellow
-                                        : Color.white.opacity(0.25)
-                                )
-                            )
-                            .foregroundColor(
-                                camera.currentLensID == lens.id ? .black : .white
-                            )
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 模式切换：照片/录像（抽屉内）+ 自动/Pro（顶部悬浮胶囊）
-
-    private var captureModePicker: some View {
-        Picker("模式", selection: Binding(
-            get: { camera.mode },
-            set: { camera.setMode($0) }
-        )) {
-            Text("照片").tag(CaptureMode.photo)
-            Text("录像").tag(CaptureMode.video)
-        }
-        .pickerStyle(.segmented)
-        .frame(maxWidth: 280)
-    }
-
-    private var controlModePicker: some View {
-        Picker("控制", selection: Binding(
-            get: { camera.controlMode },
-            set: { camera.setControlMode($0) }
-        )) {
-            ForEach(ControlMode.allCases) { mode in
-                Text(mode.label).tag(mode)
-            }
-        }
-        .pickerStyle(.segmented)
-        .frame(width: 132)
-    }
-
-    // MARK: - 创意模式（仅照片）
-
-    private var creativeRow: some View {
-        chipScroll {
-            ForEach(CreativeMode.allCases) { mode in
-                chip(mode.label, selected: camera.creativeMode == mode) {
-                    camera.setCreativeMode(mode)
-                }
-            }
-        }
-    }
-
-    private var timelapseRow: some View {
-        HStack(spacing: 8) {
-            Text("间隔")
-                .font(.caption.bold())
-                .foregroundColor(.white)
-            Stepper(
-                value: Binding(
-                    get: { camera.timelapseInterval },
-                    set: { camera.timelapseInterval = $0 }
-                ),
-                in: 0.5...10,
-                step: 0.5
-            ) {
-                Text(String(format: "%.1f 秒", camera.timelapseInterval))
-                    .font(.caption)
-                    .foregroundColor(.white)
-            }
-            .accentColor(.yellow)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    // MARK: - 照片格式 / Live Photo
-
-    private var formatRow: some View {
-        HStack(spacing: 8) {
-            chipScroll {
-                ForEach(PhotoFormatOption.allCases) { format in
-                    let needsRaw = format != .heif
-                    chip(
-                        needsRaw && !camera.rawAvailable ? "\(format.label) 不支持" : format.label,
-                        selected: camera.photoFormat == format,
-                        disabled: needsRaw && !camera.rawAvailable
-                    ) {
-                        camera.setPhotoFormat(format)
-                    }
+    private func formatRow(width: CGFloat) -> some View {
+        chipScroll(width: width) {
+            ForEach(PhotoFormatOption.allCases) { format in
+                let needsRaw = format != .heif
+                chip(
+                    needsRaw && !camera.rawAvailable
+                        ? "\(format.label) 不支持" : format.label,
+                    selected: camera.photoFormat == format,
+                    disabled: needsRaw && !camera.rawAvailable
+                ) {
+                    camera.setPhotoFormat(format)
                 }
             }
             if camera.livePhotoAvailable {
-                Toggle(isOn: Binding(
-                    get: { camera.livePhotoEnabled },
-                    set: { camera.setLivePhoto($0) }
-                )) {
-                    Text("Live")
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
+                chip("Live", selected: camera.livePhotoEnabled) {
+                    camera.setLivePhoto(!camera.livePhotoEnabled)
                 }
-                .toggleStyle(.switch)
-                .fixedSize()
             }
         }
     }
 
     // MARK: - 视频规格 / 防抖 / 180° 快门
 
-    private var videoRow: some View {
-        VStack(spacing: 8) {
-            chipScroll {
+    private func videoRows(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            chipScroll(width: width) {
                 ForEach(camera.availableVideoSpecs) { spec in
                     chip(spec.label, selected: camera.videoSpec == spec) {
                         camera.setVideoSpec(spec)
                     }
                 }
             }
-            HStack(spacing: 8) {
-                chipScroll {
-                    ForEach(StabilizationOption.allCases) { option in
-                        chip(option.label, selected: camera.stabilization == option) {
-                            camera.setStabilization(option)
-                        }
+            chipScroll(width: width) {
+                ForEach(StabilizationOption.allCases) { option in
+                    chip("防抖·\(option.label)",
+                         selected: camera.stabilization == option) {
+                        camera.setStabilization(option)
                     }
                 }
                 if camera.controlMode == .pro {
                     chip("180°快门", selected: false) {
                         camera.apply180Shutter()
                     }
-                    .fixedSize()
                 }
             }
         }
+        .frame(width: width)
     }
 
     // MARK: - 滤镜条：内置滤镜 + 导入的 .cube LUT
 
-    private var filterRow: some View {
-        chipScroll {
+    private func filterRow(width: CGFloat) -> some View {
+        chipScroll(width: width) {
             ForEach(PhotoFilter.allCases) { filter in
                 chip(filter.label,
                      selected: camera.customLUT == nil && camera.filter == filter) {
@@ -518,42 +419,149 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 曝光补偿（仅 Auto；Pro 用手动参数 + 测光表）
+    // MARK: - 间隔秒数（小 +/- 钮，不用巨型 Stepper）
 
-    private var evRow: some View {
+    private func timelapseRow(width: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            Text("间隔")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
+            smallRoundButton(systemImage: "minus") {
+                camera.timelapseInterval = max(0.5, camera.timelapseInterval - 0.5)
+            }
+            Text(String(format: "%.1f 秒", camera.timelapseInterval))
+                .font(.system(size: 13))
+                .foregroundColor(.white)
+                .frame(width: 52)
+            smallRoundButton(systemImage: "plus") {
+                camera.timelapseInterval = min(10, camera.timelapseInterval + 0.5)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(width: width, height: 30)
+    }
+
+    private func smallRoundButton(systemImage: String,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .bold))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.white.opacity(0.16)))
+                .foregroundColor(.white)
+        }
+    }
+
+    // MARK: - 镜头小胶囊（高 28，居中；只有硬件真的有多颗后置镜头时才出现）
+
+    @ViewBuilder
+    private var lensRow: some View {
+        if !camera.isFront, let cap = camera.capability, cap.backLenses.count > 1 {
+            HStack(spacing: 2) {
+                ForEach(cap.backLenses) { lens in
+                    Button {
+                        camera.selectLens(lens)
+                    } label: {
+                        Text(lens.label)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .frame(minWidth: 40)
+                            .frame(height: 24)
+                            .background(
+                                Capsule().fill(
+                                    camera.currentLensID == lens.id
+                                        ? Color.yellow : Color.clear))
+                            .foregroundColor(
+                                camera.currentLensID == lens.id ? .black : .white)
+                    }
+                }
+            }
+            .padding(2)
+            .background(Color.black.opacity(0.4))
+            .clipShape(Capsule())
+            .frame(height: 28)
+        }
+    }
+
+    // MARK: - 模式小字横滚（iOS 相机式，选中黄色；录像与创意模式同行）
+
+    private func modeRow(width: CGFloat) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 20) {
+                modeItem("录像", selected: camera.mode == .video) {
+                    camera.setMode(.video)
+                }
+                modeItem("照片", selected: camera.mode == .photo
+                         && camera.creativeMode == .normal) {
+                    camera.setMode(.photo)
+                    camera.setCreativeMode(.normal)
+                }
+                ForEach(CreativeMode.allCases.filter { $0 != .normal }) { mode in
+                    modeItem(mode.label, selected: camera.mode == .photo
+                             && camera.creativeMode == mode) {
+                        camera.setMode(.photo)
+                        camera.setCreativeMode(mode)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minWidth: width, alignment: .center)
+            .frame(height: 28)
+        }
+        .frame(width: width, height: 28)
+    }
+
+    private func modeItem(_ title: String, selected: Bool,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(selected ? .yellow : .white)
+                .shadow(color: .black.opacity(0.6), radius: 2, x: 0, y: 1)
+                .frame(height: 28)
+        }
+    }
+
+    // MARK: - 曝光补偿细条（仅 Auto，高 24；Pro 用手动参数 + 测光表）
+
+    private func evRow(width: CGFloat) -> some View {
         HStack(spacing: 8) {
             Text("EV")
-                .font(.caption.bold())
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(.white)
-            Slider(
+                .frame(width: 24, alignment: .leading)
+            ThinSlider(
                 value: Binding(
-                    get: { camera.exposureBias },
-                    set: { camera.setExposureBias($0) }
+                    get: { Double(camera.exposureBias) },
+                    set: { camera.setExposureBias(Float($0)) }
                 ),
-                in: camera.biasRange,
+                range: Double(camera.biasRange.lowerBound)
+                    ... Double(camera.biasRange.upperBound),
                 step: 0.1
             )
-            .accentColor(.yellow)
             Text(String(format: "%+.1f", camera.exposureBias))
-                .font(.caption)
+                .font(.system(size: 12))
                 .foregroundColor(.white)
-                .frame(width: 36)
+                .frame(width: 36, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.45))
+        .frame(width: width, height: 32)
+        .background(Color.black.opacity(0.4))
         .clipShape(Capsule())
     }
 
-    // MARK: - Pro 面板：手动 ISO / 快门 / 对焦 / 白平衡 / 锁定 / 测光表
+    // MARK: - Pro 面板：5 行细滑杆（行高 36）+ 锁定 + 测光表，宽度钉死
 
-    private var proPanel: some View {
-        VStack(spacing: 8) {
+    private func proPanel(width: CGFloat, compact: Bool = false) -> some View {
+        VStack(spacing: 2) {
             sliderRow(
                 title: "ISO",
                 valueText: "\(Int(camera.manualISO.rounded()))",
                 binding: isoBinding,
                 range: isoLogRange,
+                rowHeight: compact ? 30 : 36,
                 disabled: !isoRangeValid
             )
             sliderRow(
@@ -561,6 +569,7 @@ struct ContentView: View {
                 valueText: shutterText(Double(camera.shutterSeconds)),
                 binding: shutterBinding,
                 range: shutterLogRange,
+                rowHeight: compact ? 30 : 36,
                 disabled: !shutterRangeValid
             )
             sliderRow(
@@ -570,6 +579,7 @@ struct ContentView: View {
                     : "固定对焦",
                 binding: focusBinding,
                 range: 0...1,
+                rowHeight: compact ? 30 : 36,
                 disabled: !camera.manualFocusSupported
             )
             sliderRow(
@@ -577,70 +587,77 @@ struct ContentView: View {
                 valueText: "\(Int(camera.wbTemperature.rounded()))K",
                 binding: wbTemperatureBinding,
                 range: 2000...10000,
-                step: 50
+                step: 50,
+                rowHeight: compact ? 30 : 36
             )
             sliderRow(
                 title: "Tint",
                 valueText: String(format: "%+.0f", camera.wbTint),
                 binding: wbTintBinding,
                 range: -50...50,
-                step: 1
+                step: 1,
+                rowHeight: compact ? 30 : 36
             )
             HStack(spacing: 8) {
                 chip("AE 锁", selected: camera.aeLocked) { camera.toggleAELock() }
                 chip("AF 锁", selected: camera.afLocked) { camera.toggleAFLock() }
                 chip("AWB 锁", selected: camera.awbLocked) { camera.toggleAWBLock() }
-                Spacer()
+                Spacer(minLength: 0)
             }
+            .frame(height: 32)
             HStack(spacing: 12) {
                 Text("测光 \(String(format: "%+.1f", camera.meterOffset)) EV")
                 Text("当前 ISO \(Int(camera.currentISO.rounded()))")
                 Text("快门 \(shutterText(Double(camera.currentShutter)))")
-                Spacer()
+                Spacer(minLength: 0)
             }
-            .font(.caption.bold())
+            .font(.system(size: 11, weight: .semibold))
             .foregroundColor(.yellow)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(height: 18)
         }
-        .padding(10)
-        .background(Color.black.opacity(0.5))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(width: width)
+        .background(Color.black.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     private func sliderRow(title: String, valueText: String,
                            binding: Binding<Double>,
                            range: ClosedRange<Double>,
                            step: Double? = nil,
+                           rowHeight: CGFloat = 36,
                            disabled: Bool = false) -> some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.caption.bold())
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(.white)
-                .frame(width: 36, alignment: .leading)
-            Group {
-                if let step {
-                    Slider(value: binding, in: range, step: step)
-                } else {
-                    Slider(value: binding, in: range)
-                }
-            }
-            .accentColor(.yellow)
-            .disabled(disabled)
-            .opacity(disabled ? 0.35 : 1)
+                .lineLimit(1)
+                .frame(width: 40, alignment: .leading)
+            ThinSlider(value: binding, range: range, step: step)
+                .disabled(disabled)
+                .opacity(disabled ? 0.35 : 1)
             Text(valueText)
-                .font(.caption)
+                .font(.system(size: 12))
                 .foregroundColor(.white)
-                .frame(width: 64, alignment: .trailing)
+                .lineLimit(1)
+                .frame(width: 58, alignment: .trailing)
         }
+        .frame(height: rowHeight)
     }
 
     // 对数映射：滑杆位置 = ln(值)，拖动时 exp 还原；range 非法时回退到安全区间并禁用滑杆
     private var isoRangeValid: Bool {
-        camera.isoRange.lowerBound > 0 && camera.isoRange.upperBound > camera.isoRange.lowerBound
+        camera.isoRange.lowerBound > 0
+            && camera.isoRange.upperBound > camera.isoRange.lowerBound
     }
 
     private var isoLogRange: ClosedRange<Double> {
         guard isoRangeValid else { return log(25.0)...log(3200.0) }
-        return log(Double(camera.isoRange.lowerBound))...log(Double(camera.isoRange.upperBound))
+        return log(Double(camera.isoRange.lowerBound))
+            ... log(Double(camera.isoRange.upperBound))
     }
 
     private var isoBinding: Binding<Double> {
@@ -651,17 +668,22 @@ struct ContentView: View {
     }
 
     private var shutterRangeValid: Bool {
-        camera.shutterRange.lowerBound > 0 && camera.shutterRange.upperBound > camera.shutterRange.lowerBound
+        camera.shutterRange.lowerBound > 0
+            && camera.shutterRange.upperBound > camera.shutterRange.lowerBound
     }
 
     private var shutterLogRange: ClosedRange<Double> {
         guard shutterRangeValid else { return log(1.0 / 8000.0)...log(1.0) }
-        return log(Double(camera.shutterRange.lowerBound))...log(Double(camera.shutterRange.upperBound))
+        return log(Double(camera.shutterRange.lowerBound))
+            ... log(Double(camera.shutterRange.upperBound))
     }
 
     private var shutterBinding: Binding<Double> {
         Binding(
-            get: { clamp(log(max(Double(camera.shutterSeconds), 0.00001)), to: shutterLogRange) },
+            get: {
+                clamp(log(max(Double(camera.shutterSeconds), 0.00001)),
+                      to: shutterLogRange)
+            },
             set: { camera.setShutter(exp($0)) }
         )
     }
@@ -683,7 +705,8 @@ struct ContentView: View {
     private var wbTintBinding: Binding<Double> {
         Binding(
             get: { Double(camera.wbTint) },
-            set: { camera.setWhiteBalance(temperature: camera.wbTemperature, tint: Float($0)) }
+            set: { camera.setWhiteBalance(temperature: camera.wbTemperature,
+                                          tint: Float($0)) }
         )
     }
 
@@ -701,25 +724,18 @@ struct ContentView: View {
         return "1/\(Int((1 / seconds).rounded()))"
     }
 
-    // MARK: - 底部栏：缩略图 / 快门 / 前后切换
+    // MARK: - 快门行：缩略图 44 / 快门 68 / 翻转 44（iOS 相机尺寸）
 
-    private var bottomBar: some View {
+    private func shutterRow(width: CGFloat) -> some View {
         HStack {
             thumbnail
-                .frame(width: 48, height: 48)
-            Spacer()
+            Spacer(minLength: 0)
             shutterButton
-            Spacer()
-            Button {
-                camera.switchCamera()
-            } label: {
-                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                    .font(.title2)
-                    .foregroundColor(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Circle().fill(Color.white.opacity(0.2)))
-            }
+            Spacer(minLength: 0)
+            flipButton
         }
+        .padding(.horizontal, 12)
+        .frame(width: width, height: 72)
     }
 
     private var thumbnail: some View {
@@ -735,10 +751,25 @@ struct ContentView: View {
                     Color.white.opacity(0.15)
                 }
             }
-            .frame(width: 48, height: 48)
+            .frame(width: 44, height: 44)
+            .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.white.opacity(0.7), lineWidth: 1))
         }
         .disabled(camera.recentItems.isEmpty)
+    }
+
+    private var flipButton: some View {
+        Button {
+            camera.switchCamera()
+        } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(Color.black.opacity(0.35)))
+        }
     }
 
     private var isTimelapseMode: Bool {
@@ -755,23 +786,24 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Circle()
-                    .stroke(Color.white, lineWidth: 4)
-                    .frame(width: 74, height: 74)
+                    .stroke(Color.white, lineWidth: 3)
+                    .frame(width: 68, height: 68)
                 if camera.mode == .video {
-                    RoundedRectangle(cornerRadius: camera.isRecording ? 6 : 28)
+                    RoundedRectangle(cornerRadius: camera.isRecording ? 5 : 26)
                         .fill(Color.red)
-                        .frame(width: camera.isRecording ? 30 : 56,
-                               height: camera.isRecording ? 30 : 56)
+                        .frame(width: camera.isRecording ? 26 : 54,
+                               height: camera.isRecording ? 26 : 54)
                 } else if isTimelapseMode && camera.isTimelapse {
-                    RoundedRectangle(cornerRadius: 6)
+                    RoundedRectangle(cornerRadius: 5)
                         .fill(Color.red)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 26, height: 26)
                 } else {
                     Circle()
                         .fill(isTimelapseMode ? Color.yellow : Color.white)
-                        .frame(width: 62, height: 62)
+                        .frame(width: 56, height: 56)
                 }
             }
+            .frame(width: 68, height: 68)
         }
         .disabled(camera.isStacking)
         .opacity(camera.isStacking ? 0.4 : 1)
@@ -794,5 +826,56 @@ struct ContentView: View {
             get: { camera.notice != nil },
             set: { if !$0 { camera.notice = nil } }
         )
+    }
+}
+
+/// 细滑杆：轨道 4pt、滑块头 16pt，替代系统 Slider 的巨型滑块头。
+/// 拖动按 x 比例换算值，step 非空时吸附到步进。
+struct ThinSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let fraction = fractionOfValue
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.3))
+                    .frame(width: width, height: 4)
+                Capsule()
+                    .fill(Color.yellow)
+                    .frame(width: max(4, width * fraction), height: 4)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 16, height: 16)
+                    .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
+                    .offset(x: min(max(0, width * fraction - 8), width - 16))
+            }
+            .frame(width: width, height: 24)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let f = min(max(drag.location.x / width, 0), 1)
+                        var newValue = range.lowerBound
+                            + f * (range.upperBound - range.lowerBound)
+                        if let step, step > 0 {
+                            newValue = (newValue / step).rounded() * step
+                        }
+                        value = min(max(newValue, range.lowerBound),
+                                    range.upperBound)
+                    }
+            )
+        }
+        .frame(height: 24)
+    }
+
+    private var fractionOfValue: CGFloat {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        let f = (value - range.lowerBound) / span
+        return CGFloat(min(max(f, 0), 1))
     }
 }

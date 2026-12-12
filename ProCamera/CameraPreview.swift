@@ -21,6 +21,12 @@ struct CameraPreview: UIViewRepresentable {
         return view
     }
 
+    /// 尺寸完全听 SwiftUI 的 frame 提案，不让预览层自带固有尺寸撑大布局。
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PreviewView,
+                      context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateUIView(_ uiView: PreviewView, context: Context) {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
@@ -78,16 +84,20 @@ struct GridOverlay: View {
 }
 
 /// 全屏叠加图：滤镜预览 / zebra / peaking 共用。
+/// 尺寸显式钉死为传入的整屏 size 并 clipped——scaledToFill 若只给
+/// maxWidth/maxHeight .infinity，图片固有宽高比会把父 ZStack 撑出
+/// 屏幕（build 5 控件右切、预览上下黑边的根因）。
 /// 不拦截触摸，点按对焦与双指变焦仍落到下面的预览层。
 struct OverlayImageView: View {
     let image: UIImage
     var opacity: Double = 1
+    let size: CGSize
 
     var body: some View {
         Image(uiImage: image)
             .resizable()
             .scaledToFill()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: size.width, height: size.height)
             .clipped()
             .opacity(opacity)
             .allowsHitTesting(false)
@@ -115,8 +125,8 @@ struct HistogramView: View {
                 context.fill(Path(rect), with: .color(Color.white.opacity(0.85)))
             }
         }
-        .frame(width: 104, height: 44)
-        .padding(6)
+        .frame(width: 96, height: 40)
+        .padding(4)
         .background(Color.black.opacity(0.45))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .allowsHitTesting(false)

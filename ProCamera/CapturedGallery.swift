@@ -80,6 +80,8 @@ struct GalleryView: View {
 struct CapturedDetailView: View {
     let item: CapturedItem
     @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+    @State private var decodedImage: UIImage?
     @State private var showFilterSheet = false
     @State private var filterMessage: String?
     @State private var isApplyingFilter = false
@@ -88,13 +90,15 @@ struct CapturedDetailView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             switch item.kind {
-            case .photo(let data):
-                if let image = UIImage(data: data) {
+            case .photo:
+                if let image = decodedImage {
                     ZoomableImage(image: image)
                 }
-            case .video(let url):
-                VideoPlayer(player: AVPlayer(url: url))
-                    .ignoresSafeArea()
+            case .video:
+                if let player {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea()
+                }
             }
             VStack {
                 HStack {
@@ -112,6 +116,15 @@ struct CapturedDetailView: View {
                 if item.photoData != nil {
                     filterBar
                 }
+            }
+        }
+        .onAppear {
+            // body 重算不重建播放器/不重复解码全图
+            if player == nil, case .video(let url) = item.kind {
+                player = AVPlayer(url: url)
+            }
+            if decodedImage == nil, let data = item.photoData {
+                decodedImage = UIImage(data: data)
             }
         }
         .sheet(isPresented: $showFilterSheet) {

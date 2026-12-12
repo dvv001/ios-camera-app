@@ -1,110 +1,125 @@
 import SwiftUI
-import UIKit
 import UniformTypeIdentifiers
 
 /// 主界面 —— 对应 Android 版 ui 层（MainActivity + CameraViewModel）：
 /// 只认 CameraManager 发布的接口与状态，不直接碰 AVCaptureSession 细节。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
-    @State private var showCapability = false
     @State private var showGallery = false
-    @State private var showDiagnostics = false
     @State private var showLUTImporter = false
     @State private var pinchBase: CGFloat = 1
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        // 布局：设置放上下黑边区，取景画面只留监看辅助（直方图 / 斑马纹 / 对焦峰值 / EV 横条）。
+        // 竖屏：顶部黑边（自动/Pro、闪光灯、网格）+ 预览 + 底部黑边（模式/格式/滤镜/快门）。
+        // 横屏：预览在左，设置收进右侧黑边栏，避免底部面板把预览压扁。
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            CameraPreview(session: camera.session) { point in
-                camera.focusAndExpose(at: point)
-            }
-            .ignoresSafeArea()
-            .gesture(pinchGesture)
-
-            // 滤镜预览覆盖实时预览；zebra / peaking 半透明叠加
-            if let filtered = camera.filteredPreview {
-                OverlayImageView(image: filtered, opacity: 1)
-                    .ignoresSafeArea()
-            }
-            if camera.showZebra, let zebra = camera.zebraImage {
-                OverlayImageView(image: zebra, opacity: 0.55)
-                    .ignoresSafeArea()
-            }
-            if camera.showPeaking, let peaking = camera.peakingImage {
-                OverlayImageView(image: peaking, opacity: 0.8)
-                    .ignoresSafeArea()
-            }
-
-            if camera.showGrid {
-                GridOverlay()
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            }
-
-            if camera.showHistogram {
-                VStack {
-                    HStack {
-                        Spacer()
-                        HistogramView(bins: camera.histogram)
+                if geo.size.width > geo.size.height {
+                    HStack(spacing: 0) {
+                        previewArea
+                        VStack(spacing: 8) {
+                            topBar
+                            captureModePicker
+                            controlsScroll(maxHeight: nil)
+                            bottomBar
+                        }
+                        .frame(width: 320)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
-                    Spacer()
+                } else {
+                    VStack(spacing: 0) {
+                        topBar
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                        previewArea
+                        bottomPanel
+                    }
                 }
-                .padding(.top, 60)
-                .padding(.horizontal, 16)
             }
-
-            VStack(spacing: 8) {
-                topBar
-                statusBanner
-                Spacer(minLength: 4)
-                controlsScroll
-                bottomBar
+            .onAppear { camera.setInterfaceLandscape(geo.size.width > geo.size.height) }
+            .onChange(of: geo.size.width > geo.size.height) { landscape in
+                camera.setInterfaceLandscape(landscape)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
+        .preferredColorScheme(.dark)
         .onAppear { camera.start() }
+        .onChange(of: camera.currentLensID) { _ in pinchBase = 1 }
         .onDisappear { camera.stop() }
         .alert("提示", isPresented: noticeBinding) {
             Button("好") { camera.notice = nil }
         } message: {
             Text(camera.notice ?? "")
         }
-        .sheet(isPresented: $showCapability) {
-            capabilitySheet
-        }
         .sheet(isPresented: $showGallery) {
             GalleryView(items: camera.recentItems)
-        }
-        .sheet(isPresented: $showDiagnostics) {
-            diagnosticsSheet
         }
         .fileImporter(
             isPresented: $showLUTImporter,
             allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data]
         ) { result in
-            if case .success(let url) = result {
+            switch result {
+            case .success(let url):
                 camera.importLUT(from: url)
+            case .failure:
+                camera.notice = "LUT 文件选择失败，请重试。"
             }
         }
     }
 
-    // MARK: - 顶部栏：能力等级 / 监看开关 / 闪光灯 / 网格 / 诊断
+    // MARK: - 预览区：画面 + 监看辅助（直方图 / 斑马纹 / 对焦峰值 / 镜头 / EV 横条）
 
-    private var topBar: some View {
-        HStack(spacing: 4) {
-            Button {
-                showCapability = true
-            } label: {
-                Text(camera.capability?.tier.rawValue ?? "…")
-                    .font(.caption.bold())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.2))
-                    .clipShape(Capsule())
+    private var previewArea: some View {
+        ZStack {
+            CameraPreview(session: camera.session,
+                          orientation: camera.captureOrientation) { point in
+                camera.focusAndExpose(at: point)
             }
-            Spacer()
+            .gesture(pinchGesture)
+
+            // 滤镜预览覆盖实时预览；zebra / peaking 半透明叠加
+            if let filtered = camera.filteredPreview {
+                OverlayImageView(image: filtered, opacity: 1)
+            }
+            if camera.showZebra, let zebra = camera.zebraImage {
+                OverlayImageView(image: zebra, opacity: 0.55)
+            }
+            if camera.showPeaking, let peaking = camera.peakingImage {
+                OverlayImageView(image: peaking, opacity: 0.8)
+            }
+
+            if camera.showGrid {
+                GridOverlay()
+                    .allowsHitTesting(false)
+            }
+
+            VStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    if camera.showHistogram {
+                        HistogramView(bins: camera.histogram)
+                    }
+                    Spacer()
+                    monitorToggles
+                }
+                statusBanner
+                Spacer(minLength: 4)
+                lensRow
+                if camera.controlMode == .auto {
+                    evRow
+                }
+            }
+            .padding(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+
+    /// 监看开关留在预览右上角：直方图 / 斑马纹 Z / 对焦峰值。
+    private var monitorToggles: some View {
+        HStack(spacing: 6) {
             overlayToggle(systemImage: "chart.bar", isOn: camera.showHistogram) {
                 camera.showHistogram.toggle()
             }
@@ -114,6 +129,15 @@ struct ContentView: View {
             overlayToggle(systemImage: "scope", isOn: camera.showPeaking) {
                 camera.showPeaking.toggle()
             }
+        }
+    }
+
+    // MARK: - 顶部黑边：自动/Pro + 闪光灯 / 网格（低频开关）
+
+    private var topBar: some View {
+        HStack(spacing: 4) {
+            controlModePicker
+            Spacer()
             if camera.hasFlash && camera.mode == .photo {
                 Button {
                     camera.flash = camera.flash.next
@@ -129,15 +153,7 @@ struct ContentView: View {
                 Image(systemName: "grid")
                     .font(.title3)
                     .frame(width: 38, height: 38)
-                    .opacity(camera.showGrid ? 1 : 0.6)
-            }
-            Button {
-                camera.refreshDiagnostics()
-                showDiagnostics = true
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.title3)
-                    .frame(width: 38, height: 38)
+                    .foregroundColor(camera.showGrid ? .yellow : .white.opacity(0.6))
             }
         }
         .foregroundColor(.white)
@@ -156,7 +172,7 @@ struct ContentView: View {
                 }
             }
             .frame(width: 38, height: 38)
-            .background(Circle().fill(isOn ? Color.yellow : Color.white.opacity(0.15)))
+            .background(Circle().fill(isOn ? Color.yellow : Color.black.opacity(0.45)))
             .foregroundColor(isOn ? .black : .white)
         }
     }
@@ -189,13 +205,24 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 底部控制区（可滚动，避免小屏溢出；取景器仍为主）
+    // MARK: - 底部黑边：照片/录像 + 拍摄设置行 + 快门栏（拇指区）
 
-    private var controlsScroll: some View {
+    private var bottomPanel: some View {
+        VStack(spacing: 8) {
+            captureModePicker
+            controlsScroll(maxHeight: camera.controlMode == .pro ? 320 : 180)
+            bottomBar
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    /// 拍摄设置行（创意/格式/视频规格/Pro 面板/滤镜）收在黑边区滚动，
+    /// 不再压在取景画面上；横屏侧栏时 maxHeight 传 nil 占满剩余高度。
+    private func controlsScroll(maxHeight: CGFloat?) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 8) {
-                lensRow
-                modeRow
                 if camera.mode == .photo {
                     creativeRow
                     if camera.creativeMode == .timelapse {
@@ -209,14 +236,11 @@ struct ContentView: View {
                     proPanel
                 }
                 filterRow
-                if camera.controlMode == .auto {
-                    evRow
-                }
             }
             .padding(.vertical, 4)
         }
-        .frame(maxHeight: camera.controlMode == .pro ? 460 : 320)
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize(horizontal: false, vertical: maxHeight != nil)
+        .frame(maxHeight: maxHeight)
     }
 
     // MARK: - 通用 chip
@@ -228,7 +252,7 @@ struct ContentView: View {
                 .font(.caption.bold())
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
-                .background(selected ? Color.yellow : Color.black.opacity(0.45))
+                .background(selected ? Color.yellow : Color.white.opacity(0.14))
                 .foregroundColor(selected ? .black : .white)
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(selected ? 0 : 0.35), lineWidth: 1))
@@ -242,7 +266,8 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 content()
             }
-            .padding(.horizontal, 2)
+            .padding(.leading, 2)
+            .padding(.trailing, 16)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -276,29 +301,31 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 模式切换：照片/录像 + Auto/Pro
+    // MARK: - 模式切换：照片/录像（底部黑边，靠快门）+ 自动/Pro（顶部黑边）
 
-    private var modeRow: some View {
-        HStack(spacing: 10) {
-            Picker("模式", selection: Binding(
-                get: { camera.mode },
-                set: { camera.setMode($0) }
-            )) {
-                Text("照片").tag(CaptureMode.photo)
-                Text("录像").tag(CaptureMode.video)
-            }
-            .pickerStyle(.segmented)
-
-            Picker("控制", selection: Binding(
-                get: { camera.controlMode },
-                set: { camera.setControlMode($0) }
-            )) {
-                ForEach(ControlMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
+    private var captureModePicker: some View {
+        Picker("模式", selection: Binding(
+            get: { camera.mode },
+            set: { camera.setMode($0) }
+        )) {
+            Text("照片").tag(CaptureMode.photo)
+            Text("录像").tag(CaptureMode.video)
         }
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 280)
+    }
+
+    private var controlModePicker: some View {
+        Picker("控制", selection: Binding(
+            get: { camera.controlMode },
+            set: { camera.setControlMode($0) }
+        )) {
+            ForEach(ControlMode.allCases) { mode in
+                Text(mode.label).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 132)
     }
 
     // MARK: - 创意模式（仅照片）
@@ -440,7 +467,10 @@ struct ContentView: View {
                 .foregroundColor(.white)
                 .frame(width: 36)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.45))
+        .clipShape(Capsule())
     }
 
     // MARK: - Pro 面板：手动 ISO / 快门 / 对焦 / 白平衡 / 锁定 / 测光表
@@ -470,12 +500,6 @@ struct ContentView: View {
                 range: 0...1,
                 disabled: !camera.manualFocusSupported
             )
-            if !camera.manualFocusSupported {
-                Text("当前镜头（超广角）为固定对焦，不支持手动对焦")
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.7))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
             sliderRow(
                 title: "色温",
                 valueText: "\(Int(camera.wbTemperature.rounded()))K",
@@ -698,86 +722,5 @@ struct ContentView: View {
             get: { camera.notice != nil },
             set: { if !$0 { camera.notice = nil } }
         )
-    }
-
-    private var capabilitySheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("设备能力画像")
-                .font(.headline)
-            if let cap = camera.capability {
-                ForEach(cap.summaryLines, id: \.self) { line in
-                    Text(line)
-                        .font(.body)
-                }
-            } else {
-                Text("正在探测…")
-            }
-            Spacer()
-            Button("关闭") { showCapability = false }
-                .frame(maxWidth: .infinity)
-        }
-        .padding(20)
-        .presentationDetents([.medium])
-    }
-
-    private var diagnosticsText: String {
-        var lines = camera.diagnosticsLines
-        if let lastError = camera.lastError {
-            lines.append("lastError: \(lastError)")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private var diagnosticsSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("诊断")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    camera.refreshDiagnostics()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-            }
-            if let lastError = camera.lastError {
-                Text(lastError)
-                    .font(.caption)
-                    .foregroundColor(.red)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    if camera.diagnosticsLines.isEmpty {
-                        Text("暂无诊断信息")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(Array(camera.diagnosticsLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-            HStack(spacing: 12) {
-                Button {
-                    UIPasteboard.general.string = diagnosticsText
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                        .frame(maxWidth: .infinity)
-                }
-                ShareLink(item: diagnosticsText) {
-                    Label("分享", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            .buttonStyle(.bordered)
-            Button("关闭") { showDiagnostics = false }
-                .frame(maxWidth: .infinity)
-        }
-        .padding(20)
-        .presentationDetents([.medium, .large])
-        .onAppear { camera.refreshDiagnostics() }
     }
 }

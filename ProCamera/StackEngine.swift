@@ -40,107 +40,42 @@ enum StackEngine {
         guard let first = datas.first else { return nil }
         if datas.count == 1 { return first }
 
-        // 只保留首帧原始 Data（单帧/失败兜底），其余帧只留 CIImage 省内存
-        var frames: [CIImage] = []
+        var frames: [(data: Data, image: CIImage)] = []
         frames.reserveCapacity(datas.count)
         for data in datas {
             if let image = decode(data, maxDimension: maxStackDimension) {
-                frames.append(image)
+                frames.append((data, image))
             }
         }
-        guard let referenceImage = frames.first else { return nil }
-        if frames.count == 1 { return datas.first }
+        guard let reference = frames.first else { return nil }
+        if frames.count == 1 { return reference.data }
 
-        let referenceExtent = referenceImage.extent
-        let referenceSmall = smallCGImage(referenceImage)
+        let referenceExtent = reference.image.extent
+        let referenceSmall = smallCGImage(reference.image)
         let smallScale: CGFloat = referenceSmall.map {
             referenceExtent.width / CGFloat($0.width)
         } ?? 1
 
-        var accumulated = referenceImage
-        // 公共交集：对齐移出的边缘不参与平均，避免边缘变暗带
-        var common = referenceExtent
+        var accumulated = reference.image
         for frame in frames.dropFirst() {
             autoreleasepool {
-                var aligned = frame
+                var aligned = frame.image
                 if let referenceSmall = referenceSmall,
-                   let targetSmall = smallCGImage(frame),
+                   let targetSmall = smallCGImage(frame.image),
                    let transform = alignmentTransform(reference: referenceSmall,
                                                       target: targetSmall,
                                                       scale: smallScale) {
-                    aligned = frame.transformed(by: transform)
+                    aligned = frame.image.transformed(by: transform)
                 }
-                common = common.intersection(aligned.extent)
                 aligned = aligned.cropped(to: referenceExtent)
                 if let sum = addition(accumulated, aligned) {
                     accumulated = sum.cropped(to: referenceExtent)
                 }
             }
         }
-        // 交集太小（大位移）时退回全幅，避免裁掉大半画面
-        let cropRect = (common.width > referenceExtent.width * 0.5
-                        && common.height > referenceExtent.height * 0.5)
-            ? common.integral : referenceExtent
+
         let averaged = scale(accumulated, by: CGFloat(1) / CGFloat(frames.count))
-            .cropped(to: cropRect)
-        guard let colorSpace = sRGB else { return nil }
-        return context.jpegRepresentation(of: averaged, colorSpace: colorSpace, options: [:])
-    }
-
-    /// 曝光包围融合：三档 -2/0/+2 先按曝光量归一化到中间档
-    /// （线性域乘 2^-bias），对齐平均后用色调曲线软压高光，
-    /// 不是简单平均（简单平均约 1.75 倍亮度、高光更溢出）。
-    static func stackBracketImages(_ datas: [Data]) -> Data? {
-        guard datas.count >= 2 else { return stackImages(datas) }
-        let biases: [Double] = [-2, 0, 2]
-        var frames: [CIImage] = []
-        for (index, data) in datas.enumerated() {
-            guard let image = decode(data, maxDimension: maxStackDimension) else { continue }
-            let bias = index < biases.count ? biases[index] : 0
-            frames.append(scale(image, by: CGFloat(pow(2.0, -bias))))
-        }
-        guard frames.count >= 2, let reference = frames.first else {
-            return stackImages(datas)
-        }
-        let referenceExtent = reference.extent
-        let referenceSmall = smallCGImage(reference)
-        let smallScale: CGFloat = referenceSmall.map {
-            referenceExtent.width / CGFloat($0.width)
-        } ?? 1
-        var accumulated = reference
-        var common = referenceExtent
-        for frame in frames.dropFirst() {
-            autoreleasepool {
-                var aligned = frame
-                if let referenceSmall = referenceSmall,
-                   let targetSmall = smallCGImage(frame),
-                   let transform = alignmentTransform(reference: referenceSmall,
-                                                      target: targetSmall,
-                                                      scale: smallScale) {
-                    aligned = frame.transformed(by: transform)
-                }
-                common = common.intersection(aligned.extent)
-                aligned = aligned.cropped(to: referenceExtent)
-                if let sum = addition(accumulated, aligned) {
-                    accumulated = sum.cropped(to: referenceExtent)
-                }
-            }
-        }
-        let cropRect = (common.width > referenceExtent.width * 0.5
-                        && common.height > referenceExtent.height * 0.5)
-            ? common.integral : referenceExtent
-        var averaged = scale(accumulated, by: CGFloat(1) / CGFloat(frames.count))
-            .cropped(to: cropRect)
-        // 软压高光：色调曲线把 >1 的线性高光平滑收回，避免硬裁白
-        if let curve = CIFilter(name: "CIToneCurve") {
-            curve.setValue(averaged, forKey: kCIInputImageKey)
-            curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
-            curve.setValue(CIVector(x: 0.25, y: 0.28), forKey: "inputPoint1")
-            curve.setValue(CIVector(x: 0.5, y: 0.52), forKey: "inputPoint2")
-            curve.setValue(CIVector(x: 0.75, y: 0.72), forKey: "inputPoint3")
-            curve.setValue(CIVector(x: 1, y: 0.92), forKey: "inputPoint4")
-            averaged = curve.outputImage?.cropped(to: cropRect) ?? averaged
-        }
+            .cropped(to: referenceExtent)
         guard let colorSpace = sRGB else { return nil }
         return context.jpegRepresentation(of: averaged, colorSpace: colorSpace, options: [:])
     }

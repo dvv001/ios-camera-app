@@ -56,7 +56,6 @@ enum FilterEngine {
     }()
 
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)
-    private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)
 
     /// Upper bound for a .cube dimension. 64^3 RGBA floats = 4 MB of cube
     /// data; anything larger is rejected instead of risking memory blow-up
@@ -83,17 +82,11 @@ enum FilterEngine {
             return data
         }
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]),
-              !image.extent.isInfinite, !image.extent.isEmpty else {
+              !image.extent.isInfinite, !image.extent.isEmpty,
+              let colorSpace = sRGB else {
             return nil
         }
         let filtered = apply(filter, lut: lut, to: image).cropped(to: image.extent)
-        // 成片不降格：HEIF + Display P3（保广色域），失败回退 sRGB JPEG
-        if let p3 = displayP3,
-           let heif = context.heifRepresentation(of: filtered, format: .RGBA8,
-                                                 colorSpace: p3, options: [:]) {
-            return heif
-        }
-        guard let colorSpace = sRGB else { return nil }
         return context.jpegRepresentation(of: filtered, colorSpace: colorSpace, options: [:])
     }
 
@@ -117,11 +110,7 @@ enum FilterEngine {
         }
         let filtered = apply(filter, lut: lut, to: scaled)
         let rect = filtered.extent.integral
-        // 与成片同一输出色彩空间（Display P3），预览不走样
-        guard !rect.isEmpty,
-              let cgImage = context.createCGImage(filtered, from: rect,
-                                                  format: .RGBA8,
-                                                  colorSpace: displayP3 ?? sRGB) else {
+        guard !rect.isEmpty, let cgImage = context.createCGImage(filtered, from: rect) else {
             return nil
         }
         return UIImage(cgImage: cgImage)
@@ -374,10 +363,6 @@ enum FilterEngine {
         guard let parsed = try? parseCube(at: url) else { return nil }
         cacheLock.lock()
         cubeCache[key] = parsed
-        // 缓存上限 6 个（每个最大约 4MB），超出淘汰任意旧条目防无界增长
-        while cubeCache.count > 6, let victim = cubeCache.keys.first(where: { $0 != key }) {
-            cubeCache.removeValue(forKey: victim)
-        }
         cacheLock.unlock()
         return parsed
     }
@@ -392,11 +377,6 @@ enum FilterEngine {
     /// ordering CIColorCubeWithColorSpace expects. DOMAIN_MIN/MAX other
     /// than 0...1 are not honoured (values are clamped to 0...1).
     private static func parseCube(at url: URL) throws -> CubeData {
-        // 先查大小再读入，防误选大文件先吃内存
-        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size]
-            as? NSNumber, size.int64Value > Int64(maxLUTFileBytes) {
-            throw lutError("LUT 文件过大")
-        }
         let raw = try Data(contentsOf: url)
         guard raw.count <= maxLUTFileBytes else {
             throw lutError("LUT 文件过大")
@@ -430,9 +410,9 @@ enum FilterEngine {
             if first.first?.isLetter == true { continue }
 
             guard tokens.count >= 3,
-                  let r = Float(tokens[0]), r.isFinite,
-                  let g = Float(tokens[1]), g.isFinite,
-                  let b = Float(tokens[2]), b.isFinite else {
+                  let r = Float(tokens[0]),
+                  let g = Float(tokens[1]),
+                  let b = Float(tokens[2]) else {
                 throw lutError("LUT 数据行格式错误")
             }
             // Bail out early on oversized data instead of allocating first.

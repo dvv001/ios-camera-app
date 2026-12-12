@@ -6,6 +6,7 @@ import UIKit
 /// 点按手势在图层内换算成设备坐标（0...1），交给 CameraManager 做对焦/测光。
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    var orientation: AVCaptureVideoOrientation = .portrait
     var onTapDevicePoint: (CGPoint) -> Void
 
     func makeUIView(context: Context) -> PreviewView {
@@ -23,6 +24,11 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewView, context: Context) {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+        }
+        if let connection = uiView.previewLayer.connection,
+           connection.isVideoOrientationSupported,
+           connection.videoOrientation != orientation {
+            connection.videoOrientation = orientation
         }
     }
 

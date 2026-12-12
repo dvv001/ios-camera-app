@@ -31,13 +31,15 @@ enum PhotoSaver {
         }
     }
 
-    /// Bayer RAW（DNG）保存：按 Apple 文档 DNG 作 .photo 主资源、
-    /// HEIF 作 .alternatePhoto（相册才认作 RAW 并给 RAW 编辑入口）。
+    /// Bayer RAW（DNG）保存：有 HEIF 时以 HEIF 为主图、DNG 为 alternatePhoto
+    /// （相册里显示 HEIF，可切换到 RAW 编辑）；无 HEIF 时 DNG 直接作主图。
     static func saveRawPair(heifData: Data?, dngData: Data, completion: ((Bool) -> Void)? = nil) {
         performSave(completion: completion) { request in
-            request.addResource(with: .photo, data: dngData, options: nil)
             if let heifData = heifData {
-                request.addResource(with: .alternatePhoto, data: heifData, options: nil)
+                request.addResource(with: .photo, data: heifData, options: nil)
+                request.addResource(with: .alternatePhoto, data: dngData, options: nil)
+            } else {
+                request.addResource(with: .photo, data: dngData, options: nil)
             }
         }
     }
@@ -52,14 +54,7 @@ enum PhotoSaver {
     ) {
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             guard status == .authorized || status == .limited else {
-                // readWrite 被拒时退 addOnly 只存资产（不入相簿），不整张丢
-                PHPhotoLibrary.requestAuthorization(for: .addOnly) { addStatus in
-                    guard addStatus == .authorized || addStatus == .limited else {
-                        completion?(false)
-                        return
-                    }
-                    saveAssetOnly(configure: configure, completion: completion)
-                }
+                completion?(false)
                 return
             }
             fetchOrCreateAlbum { album in
@@ -72,28 +67,10 @@ enum PhotoSaver {
                         albumChange.addAssets([placeholder] as NSArray)
                     }
                 }, completionHandler: { ok, _ in
-                    if ok {
-                        completion?(true)
-                    } else {
-                        // 入相簿失败（如 limited 下相簿不可写）不能拖垮整张：
-                        // 降级只存资产重试一次
-                        saveAssetOnly(configure: configure, completion: completion)
-                    }
+                    completion?(ok)
                 })
             }
         }
-    }
-
-    private static func saveAssetOnly(
-        configure: @escaping (PHAssetCreationRequest) -> Void,
-        completion: ((Bool) -> Void)?
-    ) {
-        PHPhotoLibrary.shared().performChanges({
-            let request = PHAssetCreationRequest.forAsset()
-            configure(request)
-        }, completionHandler: { ok, _ in
-            completion?(ok)
-        })
     }
 
     private static func fetchOrCreateAlbum(completion: @escaping (PHAssetCollection?) -> Void) {

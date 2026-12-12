@@ -1387,7 +1387,7 @@ final class CameraManager: NSObject, ObservableObject {
                 rawPixelFormatType: rawType,
                 processedFormat: config.photoFormat == .rawPlusHEIF ? processedFormat : nil
             )
-            settings.photoQualityPrioritization = .speed
+            settings.photoQualityPrioritization = AVCapturePhotoOutput.QualityPrioritization.speed
             return (settings, .rawPair, config.photoFormat == .rawPlusHEIF ? 2 : 1)
         }
 
@@ -1462,14 +1462,14 @@ final class CameraManager: NSObject, ObservableObject {
             ? [AVVideoCodecKey: AVVideoCodecType.hevc]
             : [AVVideoCodecKey: AVVideoCodecType.jpeg]
         let settings = AVCapturePhotoBracketSettings(
-            rawPixelFormatType: nil,
+            rawPixelFormatType: 0,
             processedFormat: processedFormat,
             bracketedSettings: biases.map {
                 AVCaptureAutoExposureBracketedStillImageSettings
                     .autoExposureSettings(exposureTargetBias: $0)
             }
         )
-        settings.photoQualityPrioritization = .speed
+        settings.photoQualityPrioritization = AVCapturePhotoOutput.QualityPrioritization.speed
         pending[settings.uniqueID] = PendingCapture(
             kind: .bracket, filter: config.filter, lut: config.lut, expectedParts: biases.count
         )
@@ -2118,7 +2118,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput,
-                     didFinishProcessingLivePhotoTo outputFileURL: URL,
+                     didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
                      duration: CMTime,
                      photoDisplayTime: CMTime,
                      resolvedSettings: AVCaptureResolvedPhotoSettings,

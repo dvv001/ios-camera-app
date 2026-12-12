@@ -200,10 +200,92 @@ enum FilterEngine {
             result = colorControls(result, saturation: 0.90, brightness: 0.03, contrast: 0.92)
             return result
         case .noir:
-            var result = run("CIPhotoEffectNoir", on: image)
-            result = colorControls(result, saturation: 1.0, brightness: -0.02, contrast: 1.15)
-            return result
+            // 黑金 is selective colour, not CIPhotoEffectNoir (that is
+            // plain black-and-white): gold hues stay, everything else
+            // drops to a contrasty grey. See blackGoldCubeData().
+            return run("CIColorCubeWithColorSpace", on: image) { filter in
+                filter.setValue(blackGoldCubeDimension, forKey: "inputCubeDimension")
+                filter.setValue(blackGoldCubeData, forKey: "inputCubeData")
+                if let colorSpace = sRGB {
+                    filter.setValue(colorSpace, forKey: "inputColorSpace")
+                }
+            }
         }
+    }
+
+    // MARK: 黑金 (black-gold) selective colour
+
+    private static let blackGoldCubeDimension = 32
+
+    /// 32^3 cube, built once. Each entry: gold hues (roughly 28-55
+    /// degrees, feathered out to 12 and 75) keep and slightly boost
+    /// their colour; all other hues become contrast-curved luminance.
+    /// The blend is also scaled by saturation, so near-grey pixels
+    /// stay grey instead of picking up a warm cast.
+    private static let blackGoldCubeData: Data = {
+        let dimension = blackGoldCubeDimension
+        var floats: [Float] = []
+        floats.reserveCapacity(dimension * dimension * dimension * 4)
+        for blueIndex in 0..<dimension {
+            for greenIndex in 0..<dimension {
+                for redIndex in 0..<dimension {
+                    let r = Double(redIndex) / Double(dimension - 1)
+                    let g = Double(greenIndex) / Double(dimension - 1)
+                    let b = Double(blueIndex) / Double(dimension - 1)
+                    let mapped = blackGoldMap(red: r, green: g, blue: b)
+                    floats.append(Float(mapped.0))
+                    floats.append(Float(mapped.1))
+                    floats.append(Float(mapped.2))
+                    floats.append(1)
+                }
+            }
+        }
+        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
+    }()
+
+    private static func blackGoldMap(red r: Double, green g: Double, blue b: Double)
+        -> (Double, Double, Double) {
+        let maxChannel = max(r, g, b)
+        let minChannel = min(r, g, b)
+        let delta = maxChannel - minChannel
+        let saturation = maxChannel > 0 ? delta / maxChannel : 0
+
+        var hue = 0.0 // degrees, 0..<360
+        if delta > 0 {
+            if maxChannel == r {
+                hue = 60 * ((g - b) / delta).truncatingRemainder(dividingBy: 6)
+            } else if maxChannel == g {
+                hue = 60 * ((b - r) / delta + 2)
+            } else {
+                hue = 60 * ((r - g) / delta + 4)
+            }
+            if hue < 0 { hue += 360 }
+        }
+
+        // Gold window: full keep 28-55 degrees, smooth feather to
+        // 12 degrees (deep orange/red) and 75 degrees (yellow-green).
+        func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+            let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        let keep = smoothstep(12, 28, hue) * (1 - smoothstep(55, 75, hue))
+        let blend = keep * min(saturation * 1.8, 1)
+
+        // Grey base: luminance with an S-curve for the 黑 half.
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let curved = min(max((luminance - 0.5) * 1.18 + 0.48, 0), 1)
+        let grey = curved * curved * (3 - 2 * curved) * 0.35 + curved * 0.65
+
+        // Gold half: push saturation a little so kept colour reads
+        // as gold against the grey, without clipping highlights.
+        let boost = 1.22
+        let goldR = min(max(grey + (r - luminance) * boost, 0), 1)
+        let goldG = min(max(grey + (g - luminance) * boost, 0), 1)
+        let goldB = min(max(grey + (b - luminance) * boost, 0), 1)
+
+        return (grey + (goldR - grey) * blend,
+                grey + (goldG - grey) * blend,
+                grey + (goldB - grey) * blend)
     }
 
     /// Runs a single-input CIFilter by name; returns the input unchanged if

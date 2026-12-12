@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import UIKit
 
 /// 一项刚拍下的内容（照片数据或录像的沙盒副本），供 App 内画廊回看。
 struct CapturedItem: Identifiable {
@@ -15,6 +16,11 @@ struct CapturedItem: Identifiable {
     var isVideo: Bool {
         if case .video = kind { return true }
         return false
+    }
+
+    var photoData: Data? {
+        if case .photo(let data) = kind { return data }
+        return nil
     }
 }
 
@@ -70,10 +76,13 @@ struct GalleryView: View {
     }
 }
 
-/// 单项查看：照片可双指放大/双击放大，录像用系统播放器播放。
+/// 单项查看：照片可双指放大/双击放大并可套滤镜另存，录像用系统播放器播放。
 struct CapturedDetailView: View {
     let item: CapturedItem
     @Environment(\.dismiss) private var dismiss
+    @State private var showFilterSheet = false
+    @State private var filterMessage: String?
+    @State private var isApplyingFilter = false
 
     var body: some View {
         ZStack {
@@ -100,6 +109,103 @@ struct CapturedDetailView: View {
                 }
                 .padding()
                 Spacer()
+                if item.photoData != nil {
+                    filterBar
+                }
+            }
+        }
+        .sheet(isPresented: $showFilterSheet) {
+            filterSheet
+        }
+    }
+
+    // MARK: - 照片滤镜另存
+
+    private var filterBar: some View {
+        VStack(spacing: 8) {
+            if let filterMessage {
+                Text(filterMessage)
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+            }
+            Button {
+                showFilterSheet = true
+            } label: {
+                Label("滤镜", systemImage: "wand.and.stars")
+                    .font(.subheadline.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(Color.white.opacity(0.2))
+                    .clipShape(Capsule())
+            }
+            .disabled(isApplyingFilter)
+        }
+        .padding(.bottom, 24)
+    }
+
+    private var filterSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("选择滤镜（另存为新照片）")
+                .font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(PhotoFilter.allCases) { filter in
+                        Button {
+                            applyFilter(filter)
+                        } label: {
+                            Text(filter.label)
+                                .font(.caption.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.15))
+                                .clipShape(Capsule())
+                        }
+                        .disabled(isApplyingFilter)
+                    }
+                }
+            }
+            if isApplyingFilter {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在处理…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Button("取消") { showFilterSheet = false }
+                .frame(maxWidth: .infinity)
+                .disabled(isApplyingFilter)
+        }
+        .padding(20)
+        .presentationDetents([.medium])
+    }
+
+    private func applyFilter(_ filter: PhotoFilter) {
+        guard let data = item.photoData else { return }
+        isApplyingFilter = true
+        filterMessage = nil
+        // 全尺寸滤镜重编码是重活，放全局队列，别堵主线程（ProgressView 也才转得起来）
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let filtered = FilterEngine.filteredPhotoData(data, filter: filter, lut: nil) else {
+                DispatchQueue.main.async {
+                    isApplyingFilter = false
+                    filterMessage = "滤镜处理失败"
+                    showFilterSheet = false
+                }
+                return
+            }
+            PhotoSaver.savePhoto(data: filtered) { success in
+                DispatchQueue.main.async {
+                    isApplyingFilter = false
+                    showFilterSheet = false
+                    filterMessage = success ? "已保存滤镜照片到相册" : "保存失败，请检查相册权限"
+                }
             }
         }
     }

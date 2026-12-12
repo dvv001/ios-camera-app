@@ -1,0 +1,370 @@
+import CoreImage
+import CoreVideo
+import Foundation
+import Metal
+import UIKit
+
+// MARK: - Filter definitions
+
+enum PhotoFilter: String, CaseIterable, Identifiable {
+    case none
+    case film
+    case mono
+    case vintage
+    case vivid
+    case warm
+    case cool
+    case fade
+    case noir
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "原图"
+        case .film: return "胶片"
+        case .mono: return "黑白"
+        case .vintage: return "复古"
+        case .vivid: return "鲜艳"
+        case .warm: return "暖调"
+        case .cool: return "冷调"
+        case .fade: return "褪色"
+        case .noir: return "黑金"
+        }
+    }
+}
+
+struct CustomLUT: Identifiable, Equatable {
+    let name: String
+    let url: URL
+
+    var id: String { name }
+}
+
+// MARK: - FilterEngine (pipeline layer)
+
+enum FilterEngine {
+
+    /// Shared context; Metal-backed when available. Intermediates are not
+    /// cached because preview frames are never reused.
+    private static let context: CIContext = {
+        let options: [CIContextOption: Any] = [.cacheIntermediates: false]
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
+
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)
+
+    /// Upper bound for a .cube dimension. 64^3 RGBA floats = 4 MB of cube
+    /// data; anything larger is rejected instead of risking memory blow-up
+    /// from a hostile or corrupt file.
+    private static let maxLUTDimension = 64
+    private static let maxLUTFileBytes = 32 * 1024 * 1024
+
+    // MARK: Public API
+
+    /// Applies `lut` when non-nil (falling back to the built-in filter if
+    /// the LUT cannot be parsed), otherwise the built-in `filter`.
+    static func apply(_ filter: PhotoFilter, lut: CustomLUT?, to image: CIImage) -> CIImage {
+        if let lut = lut, let result = applyLUT(lut, to: image) {
+            return result
+        }
+        return applyBuiltIn(filter, to: image)
+    }
+
+    /// Decodes photo data (honouring EXIF orientation), applies the filter
+    /// and re-encodes as JPEG in sRGB. With no filter and no LUT the
+    /// original data is returned untouched (keeps EXIF and quality).
+    static func filteredPhotoData(_ data: Data, filter: PhotoFilter, lut: CustomLUT?) -> Data? {
+        if filter == .none && lut == nil {
+            return data
+        }
+        guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]),
+              !image.extent.isInfinite, !image.extent.isEmpty,
+              let colorSpace = sRGB else {
+            return nil
+        }
+        let filtered = apply(filter, lut: lut, to: image).cropped(to: image.extent)
+        return context.jpegRepresentation(of: filtered, colorSpace: colorSpace, options: [:])
+    }
+
+    /// Renders a camera pixel buffer through the filter, scaled so the
+    /// longest side is at most `maxDimension`. Scaling happens before the
+    /// filter so per-frame cost stays bounded.
+    static func previewImage(from pixelBuffer: CVPixelBuffer,
+                             filter: PhotoFilter,
+                             lut: CustomLUT?,
+                             maxDimension: CGFloat) -> UIImage? {
+        guard maxDimension > 0 else { return nil }
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent
+        guard !extent.isInfinite, !extent.isEmpty else { return nil }
+
+        let longest = max(extent.width, extent.height)
+        var scaled = image
+        if longest > maxDimension {
+            let scale = maxDimension / longest
+            scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        let filtered = apply(filter, lut: lut, to: scaled)
+        let rect = filtered.extent.integral
+        guard !rect.isEmpty, let cgImage = context.createCGImage(filtered, from: rect) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    /// Copies a .cube file into Documents/LUTs/ and validates it parses.
+    /// Throws (and removes the copy) for non-.cube or malformed files.
+    static func importLUT(from url: URL) throws -> CustomLUT {
+        guard url.pathExtension.lowercased() == "cube" else {
+            throw lutError("只支持 .cube 格式的 LUT 文件")
+        }
+        let directory = try lutsDirectory()
+        let destination = directory.appendingPathComponent(url.lastPathComponent)
+
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let fileManager = FileManager.default
+        if url.standardizedFileURL != destination.standardizedFileURL {
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            try fileManager.copyItem(at: url, to: destination)
+        }
+
+        do {
+            _ = try parseCube(at: destination)
+        } catch {
+            try? fileManager.removeItem(at: destination)
+            throw error
+        }
+        invalidateCache(forPath: destination.path)
+        return CustomLUT(name: destination.deletingPathExtension().lastPathComponent,
+                         url: destination)
+    }
+
+    /// All .cube files currently in Documents/LUTs/, sorted by name.
+    static func availableLUTs() -> [CustomLUT] {
+        guard let directory = try? lutsDirectory(),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        return urls
+            .filter { $0.pathExtension.lowercased() == "cube" }
+            .map { CustomLUT(name: $0.deletingPathExtension().lastPathComponent, url: $0) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: Built-in filters
+
+    private static func applyBuiltIn(_ filter: PhotoFilter, to image: CIImage) -> CIImage {
+        switch filter {
+        case .none:
+            return image
+        case .film:
+            var result = run("CIPhotoEffectChrome", on: image)
+            result = colorControls(result, saturation: 0.92, brightness: 0.0, contrast: 1.05)
+            return result
+        case .mono:
+            var result = run("CIPhotoEffectMono", on: image)
+            result = colorControls(result, saturation: 1.0, brightness: 0.0, contrast: 1.08)
+            return result
+        case .vintage:
+            var result = run("CIPhotoEffectInstant", on: image)
+            result = channelScale(result, red: 1.06, green: 1.0, blue: 0.88)
+            result = colorControls(result, saturation: 0.85, brightness: 0.02, contrast: 0.95)
+            return result
+        case .vivid:
+            var result = run("CIVibrance", on: image) { $0.setValue(0.45, forKey: "inputAmount") }
+            result = colorControls(result, saturation: 1.35, brightness: 0.0, contrast: 1.10)
+            return result
+        case .warm:
+            var result = channelScale(image, red: 1.10, green: 1.02, blue: 0.88)
+            result = colorControls(result, saturation: 1.05, brightness: 0.01, contrast: 1.0)
+            return result
+        case .cool:
+            var result = channelScale(image, red: 0.90, green: 1.0, blue: 1.12)
+            result = colorControls(result, saturation: 1.02, brightness: 0.0, contrast: 1.02)
+            return result
+        case .fade:
+            var result = run("CIPhotoEffectFade", on: image)
+            result = colorControls(result, saturation: 0.90, brightness: 0.03, contrast: 0.92)
+            return result
+        case .noir:
+            var result = run("CIPhotoEffectNoir", on: image)
+            result = colorControls(result, saturation: 1.0, brightness: -0.02, contrast: 1.15)
+            return result
+        }
+    }
+
+    /// Runs a single-input CIFilter by name; returns the input unchanged if
+    /// the filter is unavailable or produces no output.
+    private static func run(_ name: String,
+                            on image: CIImage,
+                            configure: ((CIFilter) -> Void)? = nil) -> CIImage {
+        guard let filter = CIFilter(name: name) else { return image }
+        filter.setValue(image, forKey: kCIInputImageKey)
+        configure?(filter)
+        return filter.outputImage ?? image
+    }
+
+    private static func colorControls(_ image: CIImage,
+                                      saturation: Float,
+                                      brightness: Float,
+                                      contrast: Float) -> CIImage {
+        run("CIColorControls", on: image) { filter in
+            filter.setValue(saturation, forKey: "inputSaturation")
+            filter.setValue(brightness, forKey: "inputBrightness")
+            filter.setValue(contrast, forKey: "inputContrast")
+        }
+    }
+
+    private static func channelScale(_ image: CIImage,
+                                     red: CGFloat,
+                                     green: CGFloat,
+                                     blue: CGFloat) -> CIImage {
+        run("CIColorMatrix", on: image) { filter in
+            filter.setValue(CIVector(x: red, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            filter.setValue(CIVector(x: 0, y: green, z: 0, w: 0), forKey: "inputGVector")
+            filter.setValue(CIVector(x: 0, y: 0, z: blue, w: 0), forKey: "inputBVector")
+            filter.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            filter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBiasVector")
+        }
+    }
+
+    // MARK: LUT (.cube) support
+
+    private struct CubeData {
+        let dimension: Int
+        let data: Data
+    }
+
+    private static var cubeCache: [String: CubeData] = [:]
+    private static let cacheLock = NSLock()
+
+    private static func applyLUT(_ lut: CustomLUT, to image: CIImage) -> CIImage? {
+        guard let cube = cachedCube(at: lut.url),
+              let colorSpace = sRGB,
+              let filter = CIFilter(name: "CIColorCubeWithColorSpace") else {
+            return nil
+        }
+        filter.setValue(image, forKey: kCIInputImageKey)
+        filter.setValue(cube.dimension, forKey: "inputCubeDimension")
+        filter.setValue(cube.data, forKey: "inputCubeData")
+        filter.setValue(colorSpace, forKey: "inputColorSpace")
+        return filter.outputImage
+    }
+
+    private static func cachedCube(at url: URL) -> CubeData? {
+        // Key includes size + mtime so a re-imported file of the same name
+        // is not served stale.
+        var key = url.path
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) {
+            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            key += "|\(size)|\(modified)"
+        }
+        cacheLock.lock()
+        let cached = cubeCache[key]
+        cacheLock.unlock()
+        if let cached = cached { return cached }
+
+        guard let parsed = try? parseCube(at: url) else { return nil }
+        cacheLock.lock()
+        cubeCache[key] = parsed
+        cacheLock.unlock()
+        return parsed
+    }
+
+    private static func invalidateCache(forPath path: String) {
+        cacheLock.lock()
+        cubeCache = cubeCache.filter { !$0.key.hasPrefix(path + "|") }
+        cacheLock.unlock()
+    }
+
+    /// Parses an Adobe .cube 3D LUT. Rows are R-fastest, which matches the
+    /// ordering CIColorCubeWithColorSpace expects. DOMAIN_MIN/MAX other
+    /// than 0...1 are not honoured (values are clamped to 0...1).
+    private static func parseCube(at url: URL) throws -> CubeData {
+        let raw = try Data(contentsOf: url)
+        guard raw.count <= maxLUTFileBytes else {
+            throw lutError("LUT 文件过大")
+        }
+        let text = String(decoding: raw, as: UTF8.self)
+
+        var dimension = 0
+        var floats: [Float] = []
+
+        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard let first = tokens.first else { continue }
+            let keyword = first.uppercased()
+
+            if keyword == "LUT_3D_SIZE" {
+                guard tokens.count >= 2, let size = Int(tokens[1]),
+                      size >= 2, size <= maxLUTDimension else {
+                    throw lutError("LUT 尺寸不支持（上限 \(maxLUTDimension)）")
+                }
+                dimension = size
+                floats.reserveCapacity(size * size * size * 4)
+                continue
+            }
+            if keyword == "LUT_1D_SIZE" {
+                throw lutError("不支持 1D LUT")
+            }
+            // TITLE / DOMAIN_MIN / DOMAIN_MAX and any other keyword lines.
+            if first.first?.isLetter == true { continue }
+
+            guard tokens.count >= 3,
+                  let r = Float(tokens[0]),
+                  let g = Float(tokens[1]),
+                  let b = Float(tokens[2]) else {
+                throw lutError("LUT 数据行格式错误")
+            }
+            // Bail out early on oversized data instead of allocating first.
+            guard floats.count + 4 <= maxLUTDimension * maxLUTDimension * maxLUTDimension * 4 else {
+                throw lutError("LUT 数据量过大")
+            }
+            floats.append(min(max(r, 0), 1))
+            floats.append(min(max(g, 0), 1))
+            floats.append(min(max(b, 0), 1))
+            floats.append(1)
+        }
+
+        guard dimension >= 2, floats.count == dimension * dimension * dimension * 4 else {
+            throw lutError("LUT 数据不完整")
+        }
+        let data = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return CubeData(dimension: dimension, data: data)
+    }
+
+    private static func lutsDirectory() throws -> URL {
+        guard let documents = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first else {
+            throw lutError("找不到 Documents 目录")
+        }
+        let directory = documents.appendingPathComponent("LUTs", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true,
+                                                attributes: nil)
+        return directory
+    }
+
+    private static func lutError(_ message: String) -> NSError {
+        NSError(domain: "ProCamera.FilterEngine",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}

@@ -1,41 +1,88 @@
 # ProCamera for iOS
 
 由 Android 版 ProCamera（Kotlin + Camera2 分层骨架）移植而来的 iOS 版本：
-Swift + SwiftUI + AVFoundation，无第三方依赖。
+Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 2），
+最低系统 iOS 16。
+
+> **验证状态（诚实标注）：v2 尚未真机验证。** 本机无 Swift 工具链，
+> 代码靠静态自查 + GitHub Actions 编译把关；功能是否真能在 iPhone 12 上
+> 跑通，以文末验收清单逐项过真机为准，不要把「CI 编译过」当成「功能可用」。
 
 ## 架构对应关系
 
+分层与 Android 版一致，未改变；v2 只是把此前缺位的管线层与算法层文件
+补回来（对应 Android 原分层的 pipeline / algorithm），不是重构。
+
 | Android 版 | iOS 版 | 职责 |
 |---|---|---|
-| hal / SensorProber + DeviceCapability | `DeviceCapability.swift`（CapabilityProbe） | 开机探测镜头/ProRAW/最大尺寸，生成能力画像并分级（PRO / FULL / STANDARD / BASIC） |
-| capture / SessionController | `CameraManager.swift` | 会话配置、镜头切换、3A（点按对焦测光、EV 补偿、变焦）、拍照/录像编排 |
-| domain / PhotoSaver | `PhotoSaver.swift` | 照片/录像存入系统相册并归档到「ProCamera」相簿 |
-| ui / MainActivity + ViewModel | `ContentView.swift` + `CameraPreview.swift` | 预览、网格、镜头按钮（按硬件能力出现）、快门、能力画像弹层 |
+| hal / SensorProber + DeviceCapability | `DeviceCapability.swift`（CapabilityProbe） | 开机探测镜头/手动范围/视频规格/ProRAW/最大尺寸，生成能力画像并分级（PRO / FULL / STANDARD / BASIC） |
+| capture / SessionController | `CameraManager.swift` | 会话配置、镜头切换、3A 与手动控制、拍照/录像/Live Photo/RAW 编排 |
+| pipeline / 滤镜管线 | `FilterEngine.swift` | 预览与成片的滤镜处理管线 |
+| algorithm / 分析与多帧 | `AnalysisEngine.swift` + `StackEngine.swift` | 画面分析（直方图/峰值等）与多帧堆栈合成 |
+| domain / PhotoSaver | `PhotoSaver.swift` | 照片/录像/Live Photo/RAW 配对存入系统相册并归档到「ProCamera」相簿 |
+| ui / MainActivity + ViewModel | `ContentView.swift` + `CameraPreview.swift` | 预览、网格、镜头与规格按钮（按硬件能力出现）、快门、能力画像弹层 |
 
 自适应思路与 Android 版一致：同一份代码，界面功能随设备能力增减——
-没有超广角就不显示 0.5x 按钮，没有闪光灯就不显示闪光灯开关，永远保证能出图。
+没有超广角就不显示 0.5x 按钮，不支持的视频规格不出现，永远保证能出图。
 
-## 功能（v1）
+## 功能（v2）
 
-- 实时预览、点按对焦/测光、双指缩放
+- 实时预览、点按对焦/测光、双指缩放、三分法网格
 - 后置多镜头切换（0.5x / 1x / Tele，按实际硬件显示）、前后摄像头切换
-- 闪光灯（关/自动/开）、EV 曝光补偿滑杆、三分法网格
-- 拍照：最高分辨率输出，存入相册并归档到 ProCamera 相簿
-- 录像：带声音，存入同一相簿
+- 手动控制：ISO / 快门范围按每颗镜头 `activeFormat` 实际探测；
+  手动对焦仅在支持的镜头出现（超广角定焦，不给假入口）
+- 闪光灯（关/自动/开）、EV 曝光补偿滑杆
+- 视频规格按主摄 formats 实际探测后才显示：4K60 / 杜比4K30（HLG）/
+  1080p240 / 1080p60 / 1080p30；录像带声音，存入 ProCamera 相簿
+- Live Photo：静态图 + 配对视频归档（content identifier 由拍摄侧写入）
+- Bayer RAW（DNG）：有 HEIF 时 HEIF 主图 + DNG alternatePhoto 配对，
+  无 HEIF 时 DNG 作主图；是否可用以拍摄时 `CameraManager.rawAvailable`
+  探测为准，能力画像阶段不预判
+- 滤镜管线（FilterEngine）、画面分析与多帧堆栈（AnalysisEngine / StackEngine）
 - 左上角徽章显示能力等级，点按查看完整能力画像
+  （各镜头 ISO/快门范围、视频规格列表、RAW/ProRAW 说明）
+
+## 目标机上限：iPhone 12
+
+- 后置双摄 0.5x + 1x（无长焦），主摄 1200 万像素
+- **无 ProRAW、无 ProRes、无 LiDAR** —— 界面不出现这些假入口；
+  RAW 只有 Bayer DNG 一条路
+- 视频上限：4K60、杜比视界 4K30、慢动作 1080p240
+- 超广角定焦：无自动/手动对焦
 
 ## 构建（GitHub Actions，无需本地 Mac）
 
-1. 本仓库的 `.github/workflows/build.yml` 在 macOS 构建机上运行：
-   XcodeGen 生成工程 → xcodebuild 关闭签名编译 → 打包未签名 `ProCamera.ipa`。
-2. 构建产物在 Actions 运行页的 Artifacts 里下载。
-3. 未签名 IPA 用 LiveContainer / SideStore 以个人证书签名后安装。
+1. `.github/workflows/build.yml` 在 `macos-15` 构建机上运行：
+   优先 pin Xcode 16.4（`/Applications/Xcode_16.4.app`），镜像里没有时
+   回退默认 Xcode 并在日志里打印 `xcodebuild -version`，不让构建因此挂掉。
+2. XcodeGen 生成工程（`project.yml`，iOS 16 部署目标）→
+   xcodebuild 关闭签名编译，输出 tee 到 `build.log` → 打包未签名
+   `ProCamera.ipa`。
+3. 构建产物在 Actions 运行页的 Artifacts 里下载：`ProCamera-ipa`
+   与 `build-log`（build.log 无论成败都上传，编译错误以它为准，
+   不要只看网页日志渲染）。
+4. 未签名 IPA 用 LiveContainer / SideStore 以个人证书签名后安装。
 
 本地构建（有 Mac 时）：`brew install xcodegen && xcodegen generate` 后用 Xcode 打开。
 
+## 验收清单（真机，逐项打勾后才算 v2 可用）
+
+- [ ] CI 编译通过，`build.log` 无 error，IPA 能签名安装并启动
+- [ ] 能力画像：等级 FULL、镜头 0.5x / 1x、ISO/快门范围数值合理、
+      视频规格列表与 iPhone 12 实际一致、ProRAW 显示「不支持」
+- [ ] 0.5x / 1x 切换、点按对焦测光、双指缩放、网格、闪光灯、EV 滑杆
+- [ ] 手动 ISO / 快门 / 对焦在 1x 可调且成片生效；0.5x 无手动对焦入口
+- [ ] 拍照存入相册并归档到 ProCamera 相簿；前后摄切换正常
+- [ ] 各视频规格逐个录一段：4K60 / 杜比4K30 / 1080p240 / 1080p60 /
+      1080p30，文件分辨率、帧率、声音正确
+- [ ] Live Photo 在相册里能长按播放（不是普通照片 + 独立视频）
+- [ ] RAW：HEIF+DNG 配对在相册可切换编辑；无 HEIF 时 DNG 单独成图
+- [ ] 滤镜管线预览与成片一致；分析/堆栈功能出图正常、不崩
+- [ ] 长时间预览/录像不发热崩溃，切后台再回来会话能恢复
+
 ## 已知 TODO（诚实标注）
 
-- 夜景多帧融合（与 Android 版同一未竟项，管线位置已预留思路，未实现）
-- ProRAW 拍摄：能力画像已能探测支持与否，拍摄开关未做（目标机 iPhone 12 不支持 ProRAW）
-- 录像方向/防抖精细控制未做（v1 用系统默认）
+- v2 全部新功能未真机验证（见上），验收清单过完前不要当稳定版用
+- ProRAW 拍摄开关未做（目标机 iPhone 12 不支持；画像已能探测，
+  Pro 机型上也只是显示「支持」，拍摄路径未接）
 - App 图标未做（侧载自用，暂用系统默认图标）

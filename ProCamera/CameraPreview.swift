@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 /// 实时预览 —— 把 AVCaptureVideoPreviewLayer 桥接进 SwiftUI。
 /// 点按手势在图层内换算成设备坐标（0...1），交给 CameraManager 做对焦/测光。
@@ -67,5 +68,51 @@ struct GridOverlay: View {
             }
             .stroke(Color.white.opacity(0.45), lineWidth: 1)
         }
+    }
+}
+
+/// 全屏叠加图：滤镜预览 / zebra / peaking 共用。
+/// 不拦截触摸，点按对焦与双指变焦仍落到下面的预览层。
+struct OverlayImageView: View {
+    let image: UIImage
+    var opacity: Double = 1
+
+    var body: some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFill()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .opacity(opacity)
+            .allowsHitTesting(false)
+    }
+}
+
+/// 小直方图：bins（通常 64 个）按最大值归一化画竖条。
+struct HistogramView: View {
+    let bins: [Float]
+
+    var body: some View {
+        Canvas { context, size in
+            guard !bins.isEmpty else { return }
+            let peak = max(bins.max() ?? 0, 0.0001)
+            let barWidth = size.width / CGFloat(bins.count)
+            for (index, value) in bins.enumerated() {
+                let fraction = CGFloat(max(0, min(value / peak, 1)))
+                let height = max(1, fraction * size.height)
+                let rect = CGRect(
+                    x: CGFloat(index) * barWidth,
+                    y: size.height - height,
+                    width: max(1, barWidth - 0.5),
+                    height: height
+                )
+                context.fill(Path(rect), with: .color(Color.white.opacity(0.85)))
+            }
+        }
+        .frame(width: 128, height: 56)
+        .padding(6)
+        .background(Color.black.opacity(0.45))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .allowsHitTesting(false)
     }
 }

@@ -501,6 +501,9 @@ final class CameraManager: NSObject, ObservableObject {
             self.manualISO = min(max(self.manualISO, isoRange.lowerBound), isoRange.upperBound)
             self.shutterSeconds = min(max(self.shutterSeconds, shutterRange.lowerBound), shutterRange.upperBound)
             self.manualFocusSupported = manualFocus
+            self.aeLocked = false
+            self.afLocked = false
+            self.awbLocked = false
             self.currentISO = device.iso
             self.currentShutter = CMTimeGetSeconds(device.exposureDuration)
         }
@@ -519,6 +522,21 @@ final class CameraManager: NSObject, ObservableObject {
             applyManualExposure(iso: manualISO, shutter: shutterSeconds)
             if manualFocusSupported { applyManualFocus(position: focusPosition) }
             applyWhiteBalance(temperature: wbTemperature, tint: wbTint, quiet: true)
+        } else if let device = currentDevice,
+                  (try? device.lockForConfiguration()) != nil {
+            // Auto 归一化：同一物理设备复用时旧手动/锁定/变焦/bias 不能残留
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+            device.setExposureTargetBias(0, completionHandler: nil)
+            device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, 1)
+            device.unlockForConfiguration()
         }
         refreshDiagnostics()
     }
@@ -588,6 +606,10 @@ final class CameraManager: NSObject, ObservableObject {
             warn("堆栈拍摄进行中，暂不能切换镜头。")
             return
         }
+        if isTimelapse {
+            warn("间隔拍摄进行中，暂不能切换镜头。")
+            return
+        }
         sessionQueue.async { [weak self] in
             guard let self = self, let cap = self.probedCapability else { return }
             self.session.beginConfiguration()
@@ -618,6 +640,10 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if isStacking {
             warn("堆栈拍摄进行中，暂不能切换镜头。")
+            return
+        }
+        if isTimelapse {
+            warn("间隔拍摄进行中，暂不能切换镜头。")
             return
         }
         sessionQueue.async { [weak self] in

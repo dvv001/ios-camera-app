@@ -589,10 +589,40 @@ final class CameraManager: NSObject, ObservableObject {
     private func applyConnectionOrientation() {
         for output in [photoOutput, movieOutput, videoDataOutput] as [AVCaptureOutput] {
             guard session.outputs.contains(where: { $0 === output }),
-                  let connection = output.connection(with: .video),
-                  connection.isVideoOrientationSupported else { continue }
-            connection.videoOrientation = .portrait
+                  let connection = output.connection(with: .video) else { continue }
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = captureOrientation
+            }
+            if output === videoDataOutput {
+                // 分析/滤镜覆盖层与预览同向：前置时 data 帧同步镜像
+                if connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = false
+                    connection.isVideoMirrored = currentDevice?.position == .front
+                }
+            }
+            if output === movieOutput, connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = stabilization.avMode
+            }
         }
+    }
+
+    /// 界面方向变化（ContentView 按宽高比调用）：同步三条输出连接，
+    /// 预览层由 ContentView 把 captureOrientation 传给 CameraPreview。
+    /// 录像/堆栈/间隔进行中锁定方向，避免成片中途转幅。
+    func setInterfaceLandscape(_ landscape: Bool) {
+        if isRecording || recordingTransition || isStacking || isTimelapse { return }
+        let orientation: AVCaptureVideoOrientation
+        if landscape {
+            // UIDevice 方向与视频方向左右相反（Apple 惯例映射）
+            orientation = UIDevice.current.orientation == .landscapeRight
+                ? .landscapeLeft : .landscapeRight
+        } else {
+            orientation = UIDevice.current.orientation == .portraitUpsideDown
+                ? .portraitUpsideDown : .portrait
+        }
+        guard orientation != captureOrientation else { return }
+        publish { self.captureOrientation = orientation }
+        sessionQueue.async { [weak self] in self?.applyConnectionOrientation() }
     }
 
     // MARK: - 镜头与前后切换

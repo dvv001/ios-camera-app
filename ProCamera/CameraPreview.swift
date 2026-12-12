@@ -115,7 +115,7 @@ struct HistogramView: View {
                 context.fill(Path(rect), with: .color(Color.white.opacity(0.85)))
             }
         }
-        .frame(width: 128, height: 56)
+        .frame(width: 104, height: 44)
         .padding(6)
         .background(Color.black.opacity(0.45))
         .clipShape(RoundedRectangle(cornerRadius: 8))

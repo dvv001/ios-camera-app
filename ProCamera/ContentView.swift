@@ -7,42 +7,35 @@ struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var showGallery = false
     @State private var showLUTImporter = false
+    @State private var showSettings = false
     @State private var pinchBase: CGFloat = 1
 
     var body: some View {
-        // 布局：设置放上下黑边区，取景画面只留监看辅助（直方图 / 斑马纹 / 对焦峰值 / EV 横条）。
-        // 竖屏：顶部黑边（自动/Pro、闪光灯、网格）+ 预览 + 底部黑边（模式/格式/滤镜/快门）。
-        // 横屏：预览在左，设置收进右侧黑边栏，避免底部面板把预览压扁。
+        // 布局（2.0 build 5）：取景全屏铺满（aspectFill + ignoresSafeArea），
+        // 所有控件悬浮在画面上，不占布局高度、不再把预览压成一条。
+        // 竖屏：顶部悬浮胶囊 + 监看开关；底部默认只露快门行，
+        // 照片/录像与创意/格式/滤镜/Pro 面板收进半透明抽屉，点「设置」或上滑展开。
+        // 横屏：同样全屏，设置面板靠右半透明悬浮。
         GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
             ZStack {
                 Color.black.ignoresSafeArea()
+                previewArea
+                    .ignoresSafeArea()
 
-                if geo.size.width > geo.size.height {
-                    HStack(spacing: 0) {
-                        previewArea
-                        VStack(spacing: 8) {
-                            topBar
-                            captureModePicker
-                            controlsScroll(maxHeight: nil)
-                            bottomBar
-                        }
-                        .frame(width: 320)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
+                if landscape {
+                    landscapeOverlay
                 } else {
-                    VStack(spacing: 0) {
-                        topBar
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                        previewArea
-                        bottomPanel
-                    }
+                    portraitOverlay
                 }
             }
-            .onAppear { camera.setInterfaceLandscape(geo.size.width > geo.size.height) }
-            .onChange(of: geo.size.width > geo.size.height) { landscape in
-                camera.setInterfaceLandscape(landscape)
+            .onAppear { camera.setInterfaceLandscape(landscape) }
+            .onChange(of: landscape) { camera.setInterfaceLandscape($0) }
+        }
+        .onChange(of: camera.controlMode) { mode in
+            // 切到 Pro 自动展开抽屉露出手动面板；切回自动收起
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showSettings = mode == .pro
             }
         }
         .preferredColorScheme(.dark)
@@ -95,29 +88,117 @@ struct ContentView: View {
                 GridOverlay()
                     .allowsHitTesting(false)
             }
-
-            VStack(spacing: 8) {
-                HStack(alignment: .top, spacing: 8) {
-                    if camera.showHistogram {
-                        HistogramView(bins: camera.histogram)
-                    }
-                    Spacer()
-                    monitorToggles
-                }
-                statusBanner
-                Spacer(minLength: 4)
-                lensRow
-                if camera.controlMode == .auto {
-                    evRow
-                }
-            }
-            .padding(12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
     }
 
-    /// 监看开关留在预览右上角：直方图 / 斑马纹 Z / 对焦峰值。
+    // MARK: - 悬浮层：竖屏（顶胶囊 / 监看 / 镜头+EV / 抽屉 / 快门行）
+
+    private var portraitOverlay: some View {
+        VStack(spacing: 8) {
+            topBar
+            monitorRow
+            statusBanner
+            Spacer(minLength: 4)
+            lensRow
+            if camera.controlMode == .auto {
+                evRow
+            }
+            if showSettings {
+                drawerPanel(maxHeight: camera.controlMode == .pro ? 340 : 220)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            drawerHandle
+            bottomBar
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: - 悬浮层：横屏（右侧半透明面板，预览仍全屏）
+
+    private var landscapeOverlay: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                monitorRow
+                statusBanner
+                Spacer(minLength: 4)
+                lensRow
+                if camera.controlMode == .auto {
+                    evRow
+                        .frame(maxWidth: 320)
+                }
+            }
+            Spacer(minLength: 4)
+            VStack(spacing: 8) {
+                topBar
+                if showSettings {
+                    drawerPanel(maxHeight: nil)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+                drawerHandle
+                bottomBar
+            }
+            .frame(width: 300)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    /// 直方图（左）+ 监看开关（右），半透明小尺寸悬浮在画面上部。
+    private var monitorRow: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if camera.showHistogram {
+                HistogramView(bins: camera.histogram)
+            }
+            Spacer()
+            monitorToggles
+        }
+    }
+
+    /// 抽屉把手：点按或上滑展开设置，下滑收起。默认收起只露快门行。
+    private var drawerHandle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.25)) { showSettings.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: showSettings ? "chevron.down" : "slider.horizontal.3")
+                    .font(.caption.bold())
+                Text(showSettings ? "收起" : "设置")
+                    .font(.caption.bold())
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.45))
+            .clipShape(Capsule())
+        }
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        if value.translation.height < -12 { showSettings = true }
+                        if value.translation.height > 12 { showSettings = false }
+                    }
+                }
+        )
+    }
+
+    /// 半透明设置抽屉：照片/录像 + 创意/格式/视频规格/Pro 面板/滤镜。
+    private func drawerPanel(maxHeight: CGFloat?) -> some View {
+        VStack(spacing: 8) {
+            captureModePicker
+            controlsScroll(maxHeight: maxHeight)
+        }
+        .padding(12)
+        .background(.ultraThinMaterial)
+        .background(Color.black.opacity(0.45))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+    }
+
+    /// 监看开关悬浮在预览右上角：直方图 / 斑马纹 Z / 对焦峰值。
     private var monitorToggles: some View {
         HStack(spacing: 6) {
             overlayToggle(systemImage: "chart.bar", isOn: camera.showHistogram) {
@@ -132,7 +213,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 顶部黑边：自动/Pro + 闪光灯 / 网格（低频开关）
+    // MARK: - 顶部悬浮胶囊：自动/Pro + 闪光灯 / 网格（不占布局高度）
 
     private var topBar: some View {
         HStack(spacing: 4) {
@@ -143,20 +224,24 @@ struct ContentView: View {
                     camera.flash = camera.flash.next
                 } label: {
                     Image(systemName: camera.flash.iconName)
-                        .font(.title3)
-                        .frame(width: 38, height: 38)
+                        .font(.body)
+                        .frame(width: 34, height: 34)
                 }
             }
             Button {
                 camera.showGrid.toggle()
             } label: {
                 Image(systemName: "grid")
-                    .font(.title3)
-                    .frame(width: 38, height: 38)
+                    .font(.body)
+                    .frame(width: 34, height: 34)
                     .foregroundColor(camera.showGrid ? .yellow : .white.opacity(0.6))
             }
         }
         .foregroundColor(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.45))
+        .clipShape(Capsule())
     }
 
     private func overlayToggle(systemImage: String? = nil, text: String? = nil,
@@ -171,7 +256,7 @@ struct ContentView: View {
                         .font(.body.bold())
                 }
             }
-            .frame(width: 38, height: 38)
+            .frame(width: 34, height: 34)
             .background(Circle().fill(isOn ? Color.yellow : Color.black.opacity(0.45)))
             .foregroundColor(isOn ? .black : .white)
         }
@@ -205,21 +290,8 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 底部黑边：照片/录像 + 拍摄设置行 + 快门栏（拇指区）
-
-    private var bottomPanel: some View {
-        VStack(spacing: 8) {
-            captureModePicker
-            controlsScroll(maxHeight: camera.controlMode == .pro ? 320 : 180)
-            bottomBar
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
-    }
-
-    /// 拍摄设置行（创意/格式/视频规格/Pro 面板/滤镜）收在黑边区滚动，
-    /// 不再压在取景画面上；横屏侧栏时 maxHeight 传 nil 占满剩余高度。
+    /// 拍摄设置行（创意/格式/视频规格/Pro 面板/滤镜）收在半透明抽屉里滚动；
+    /// 横屏侧栏时 maxHeight 传 nil 占满剩余高度。
     private func controlsScroll(maxHeight: CGFloat?) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 8) {
@@ -284,7 +356,7 @@ struct ContentView: View {
                     } label: {
                         Text(lens.label)
                             .font(.caption.bold())
-                            .frame(width: 40, height: 40)
+                            .frame(width: 36, height: 36)
                             .background(
                                 Circle().fill(
                                     camera.currentLensID == lens.id
@@ -301,7 +373,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 模式切换：照片/录像（底部黑边，靠快门）+ 自动/Pro（顶部黑边）
+    // MARK: - 模式切换：照片/录像（抽屉内）+ 自动/Pro（顶部悬浮胶囊）
 
     private var captureModePicker: some View {
         Picker("模式", selection: Binding(

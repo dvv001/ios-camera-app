@@ -1,7 +1,7 @@
 # ProCamera for iOS
 
 由 Android 版 ProCamera（Kotlin + Camera2 分层骨架）移植而来的 iOS 版本：
-Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 2），
+Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 5），
 最低系统 iOS 16。
 
 > **验证状态（诚实标注）：v2 尚未真机验证。** 本机无 Swift 工具链，
@@ -66,6 +66,21 @@ Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 2
 本地构建（有 Mac 时）：`brew install xcodegen && xcodegen generate` 后用 Xcode 打开。
 
 ## 验收清单（真机，逐项打勾后才算 v2 可用）
+
+### build 5 全屏取景 UI（2026-12-13，用户否决 build 4 黑边布局后重做）
+
+- [ ] 竖屏取景全屏铺满，不再被上下黑边压成一条；点按对焦/双指变焦正常
+- [ ] 顶部悬浮胶囊：自动/Pro、闪光灯、网格可点，不遮挡主体
+- [ ] 默认只露快门行（缩略图/快门/翻转）；点「设置」或上滑展开抽屉，
+      下滑/点「收起」收回
+- [ ] 抽屉内入口齐全：照片/录像、普通/夜景堆栈/长曝光/间隔、
+      HEIF/RAW/RAW+HEIF/Live、8 滤镜+LUT 导入、视频规格/防抖
+- [ ] 切 Pro 自动展开手动面板（ISO/快门/对焦/色温/Tint/锁定/测光），
+      切回自动收起；EV 横条仅自动模式显示
+- [ ] 直方图/Z 斑马/对焦峰值开关、0.5x/1x 半透明小尺寸，不遮挡主体
+- [ ] 横屏同样全屏，设置面板靠右半透明；旋转方向与成片方向正确
+- [ ] 画廊（缩略图）可达；录像/堆栈/间隔状态横幅正常显示
+
 
 - [ ] CI 编译通过，`build.log` 无 error，IPA 能签名安装并启动
 - [ ] 能力画像：等级 FULL、镜头 0.5x / 1x、ISO/快门范围数值合理、

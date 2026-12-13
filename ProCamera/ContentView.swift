@@ -5,10 +5,11 @@ import UniformTypeIdentifiers
 /// 只认 CameraManager 发布的接口与状态，不直接碰 AVCaptureSession 细节。
 ///
 /// 布局（2.0 build 6，照 iOS 原生相机 / Halide 重做）：
-/// - 根 GeometryReader 本身 ignoresSafeArea，geo.size 就是整屏尺寸，
-///   预览与所有叠加图都显式 frame 到整屏宽高并 clipped——
-///   不再让 scaledToFill 的叠加图把 ZStack 撑出屏幕（build 5 右侧被切、
-///   上下黑边的根因），控件层只用 geo.safeAreaInsets 留边。
+/// - 根 GeometryReader 尊重 safeArea 读真实 insets（build 8 修：
+///   GeometryReader 自己 ignoresSafeArea 时 safeAreaInsets 全为 0，
+///   顶部控件钻到状态栏底下）；预览按 safeArea+insets 算整屏尺寸
+///   并反向偏移铺满，控件层留在 safeArea 内。叠加图显式 frame
+///   整屏并 clipped，不让 scaledToFill 撑大 ZStack（build 5 根因）。
 /// - 控件全部小尺寸写死 pt + 固定字号 .system(size:)，并锁
 ///   dynamicTypeSize(.medium)，不受系统大字体放大。
 /// - 不用系统 Picker/Slider/Toggle/Stepper（原生尺寸大、滑杆头巨型），
@@ -28,23 +29,32 @@ struct ContentView: View {
     @State private var focusBoxToken = 0
 
     var body: some View {
+        // 注意：GeometryReader 不能自己 ignoresSafeArea——那样 geo.safeAreaInsets
+        // 全为 0，控件层顶部边距失效、钻到状态栏底下（build 7 真机问题）。
+        // 正确做法：GeometryReader 尊重 safeArea 读真实 insets，
+        // 预览按「safeArea 尺寸 + insets」算整屏尺寸并反向偏移铺满，
+        // 控件层留在 safeArea 内。
         GeometryReader { geo in
-            let landscape = geo.size.width > geo.size.height
+            let insets = geo.safeAreaInsets
+            let fullSize = CGSize(width: geo.size.width + insets.leading + insets.trailing,
+                                  height: geo.size.height + insets.top + insets.bottom)
+            let landscape = fullSize.width > fullSize.height
             ZStack {
                 Color.black
-                previewArea(size: geo.size)
+                    .frame(width: fullSize.width, height: fullSize.height)
+                    .offset(x: -insets.leading, y: -insets.top)
+                previewArea(size: fullSize)
+                    .offset(x: -insets.leading, y: -insets.top)
                 if landscape {
-                    landscapeOverlay(size: geo.size, insets: geo.safeAreaInsets)
+                    landscapeOverlay(size: geo.size, insets: insets)
                 } else {
-                    portraitOverlay(size: geo.size, insets: geo.safeAreaInsets)
+                    portraitOverlay(size: geo.size, insets: insets)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
             .onAppear { camera.setInterfaceLandscape(landscape) }
             .onChange(of: landscape) { camera.setInterfaceLandscape($0) }
         }
-        .ignoresSafeArea()
         .dynamicTypeSize(.medium)
         .preferredColorScheme(.dark)
         .onAppear { camera.start() }
@@ -151,9 +161,11 @@ struct ContentView: View {
             modeRow(width: contentWidth)
             shutterRow(width: contentWidth)
         }
+        // size 已是 safeArea 尺寸，顶部只需再留 8pt 呼吸边距，
+        // 不要再加 insets.top（会双重计数、把控件压下去）
         .padding(.horizontal, 12)
-        .padding(.top, insets.top + 6)
-        .padding(.bottom, insets.bottom + 8)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
         .frame(width: size.width, height: size.height)
     }
 
@@ -161,8 +173,8 @@ struct ContentView: View {
 
     private func landscapeOverlay(size: CGSize, insets: EdgeInsets) -> some View {
         let shutterColumnWidth: CGFloat = 86
-        let leftWidth = size.width - insets.leading - insets.trailing
-            - 12 - 8 - shutterColumnWidth - 8
+        // size 已扣除左右刘海/Home 条 safeArea，不再重复减 insets
+        let leftWidth = size.width - 12 - 8 - shutterColumnWidth - 8
         return HStack(alignment: .center, spacing: 8) {
             VStack(spacing: 4) {
                 topRow(width: leftWidth)
@@ -199,7 +211,7 @@ struct ContentView: View {
                 }
             }
             .frame(width: leftWidth)
-            .frame(maxHeight: size.height - insets.top - insets.bottom - 12)
+            .frame(maxHeight: size.height - 12)
             .clipped()
 
             VStack(spacing: 18) {
@@ -209,10 +221,10 @@ struct ContentView: View {
             }
             .frame(width: shutterColumnWidth)
         }
-        .padding(.leading, insets.leading + 12)
-        .padding(.trailing, insets.trailing + 8)
-        .padding(.top, insets.top + 6)
-        .padding(.bottom, insets.bottom + 6)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
         .frame(width: size.width, height: size.height)
     }
 

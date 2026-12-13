@@ -1,7 +1,7 @@
 # ProCamera for iOS
 
 由 Android 版 ProCamera（Kotlin + Camera2 分层骨架）移植而来的 iOS 版本：
-Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 7），
+Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 8），
 最低系统 iOS 16。
 
 > **验证状态（诚实标注）：v2 尚未真机验证。** 本机无 Swift 工具链，
@@ -66,6 +66,15 @@ Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 7
 本地构建（有 Mac 时）：`brew install xcodegen && xcodegen generate` 后用 Xcode 打开。
 
 ## 验收清单（真机，逐项打勾后才算 v2 可用）
+
+### build 8 顶部控件避开状态栏（2026-12-13，build 7 真机反馈后）
+
+- [ ] 顶部行在状态栏下方：自动/Pro 胶囊不被时间遮住、右侧图标
+      不与信号/电量重叠（根因：GeometryReader 自己 ignoresSafeArea
+      时 safeAreaInsets 全为 0；已改外层读真实 insets、预览手动铺满）
+- [ ] 预览仍真全屏铺满（状态栏/Home 条下都有画面、无黑边）
+- [ ] 横屏左右控件避开刘海/Home 条、不溢出
+- [ ] 底部快门行位置不变（Home 条上方）
 
 ### build 7 打包前全量抓 Bug 修复（2026-12-13，用户真机反馈后）
 

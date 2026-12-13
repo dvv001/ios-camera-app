@@ -7,7 +7,8 @@ import UIKit
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var orientation: AVCaptureVideoOrientation = .portrait
-    var onTapDevicePoint: (CGPoint) -> Void
+    /// (devicePoint, layerPoint)：layerPoint 供 UI 画对焦框
+    var onTapDevicePoint: (CGPoint, CGPoint) -> Void
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
@@ -28,6 +29,9 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
+        // 刷新回调闭包：否则 coordinator 持有首次捕获的 @State 旧值，
+        // 点预览收面板等逻辑会拿到过期状态失效
+        context.coordinator.onTap = onTapDevicePoint
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
         }
@@ -43,14 +47,14 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject {
-        let onTap: (CGPoint) -> Void
-        init(onTap: @escaping (CGPoint) -> Void) { self.onTap = onTap }
+        var onTap: (CGPoint, CGPoint) -> Void
+        init(onTap: @escaping (CGPoint, CGPoint) -> Void) { self.onTap = onTap }
 
         @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard let view = recognizer.view as? PreviewView else { return }
             let layerPoint = recognizer.location(in: view)
             let devicePoint = view.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
-            onTap(devicePoint)
+            onTap(devicePoint, layerPoint)
         }
     }
 

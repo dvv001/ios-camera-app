@@ -22,7 +22,10 @@ struct ContentView: View {
     @State private var showGallery = false
     @State private var showLUTImporter = false
     @State private var showSettings = false
+    @State private var showProPanel = true
     @State private var pinchBase: CGFloat = 1
+    @State private var focusBoxPoint: CGPoint?
+    @State private var focusBoxToken = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -73,7 +76,17 @@ struct ContentView: View {
     private func previewArea(size: CGSize) -> some View {
         ZStack {
             CameraPreview(session: camera.session,
-                          orientation: camera.captureOrientation) { point in
+                          orientation: camera.captureOrientation) { point, layerPoint in
+                // 点预览区收起设置面板（对焦照常），面板不再只能靠顶部小钮收
+                if showSettings {
+                    withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
+                }
+                focusBoxPoint = layerPoint
+                focusBoxToken += 1
+                let token = focusBoxToken
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    if focusBoxToken == token { focusBoxPoint = nil }
+                }
                 camera.focusAndExpose(at: point)
             }
             .frame(width: size.width, height: size.height)
@@ -87,6 +100,13 @@ struct ContentView: View {
             }
             if camera.showPeaking, let peaking = camera.peakingImage {
                 OverlayImageView(image: peaking, opacity: 0.8, size: size)
+            }
+            if let focusBoxPoint {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color.yellow, lineWidth: 1.5)
+                    .frame(width: 64, height: 64)
+                    .position(focusBoxPoint)
+                    .allowsHitTesting(false)
             }
             if camera.showGrid {
                 GridOverlay()
@@ -105,7 +125,7 @@ struct ContentView: View {
         return VStack(spacing: 8) {
             topRow(width: contentWidth)
             statusBanner
-            if camera.showHistogram {
+            if camera.showHistogram && !camera.histogram.isEmpty {
                 HStack {
                     HistogramView(bins: camera.histogram)
                     Spacer(minLength: 0)
@@ -118,7 +138,11 @@ struct ContentView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if camera.controlMode == .pro {
-                proPanel(width: contentWidth)
+                if showProPanel {
+                    proPanel(width: contentWidth)
+                } else {
+                    proCollapsedPill
+                }
             }
             if camera.controlMode == .auto {
                 evRow(width: contentWidth)
@@ -143,7 +167,7 @@ struct ContentView: View {
             VStack(spacing: 4) {
                 topRow(width: leftWidth)
                 statusBanner
-                if camera.showHistogram {
+                if camera.showHistogram && !camera.histogram.isEmpty {
                     HStack {
                         HistogramView(bins: camera.histogram)
                         Spacer(minLength: 0)
@@ -155,11 +179,18 @@ struct ContentView: View {
                     settingsPanel(width: leftWidth, maxContentHeight: 76)
                         .transition(.opacity)
                 }
-                if camera.controlMode == .pro {
-                    proPanel(width: leftWidth, compact: true)
-                }
-                if camera.controlMode == .auto {
-                    evRow(width: leftWidth)
+                // 横屏高度有限：设置面板展开时暂隐 Pro/EV，防上下溢出叠压
+                if !showSettings {
+                    if camera.controlMode == .pro {
+                        if showProPanel {
+                            proPanel(width: leftWidth, compact: true)
+                        } else {
+                            proCollapsedPill
+                        }
+                    }
+                    if camera.controlMode == .auto {
+                        evRow(width: leftWidth)
+                    }
                 }
                 // 横屏高度有限：展开设置时暂隐镜头/模式行，防上下溢出
                 if !showSettings {
@@ -168,6 +199,8 @@ struct ContentView: View {
                 }
             }
             .frame(width: leftWidth)
+            .frame(maxHeight: size.height - insets.top - insets.bottom - 12)
+            .clipped()
 
             VStack(spacing: 18) {
                 thumbnail
@@ -208,7 +241,11 @@ struct ContentView: View {
                 camera.showPeaking.toggle()
             }
             iconButton(systemImage: "slider.horizontal.3", isOn: showSettings) {
-                withAnimation(.easeInOut(duration: 0.22)) { showSettings.toggle() }
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    showSettings.toggle()
+                    // 设置与 Pro 面板互斥：同开占半屏以上（build6 投诉链条）
+                    if showSettings { showProPanel = false }
+                }
             }
         }
         .frame(width: width, height: 30)
@@ -218,12 +255,20 @@ struct ContentView: View {
         HStack(spacing: 0) {
             ForEach(ControlMode.allCases) { mode in
                 Button {
-                    camera.setControlMode(mode)
+                    if mode == .pro && camera.controlMode == .pro {
+                        // 已在 Pro 时再点 Pro = 收起/展开手动面板
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            showProPanel.toggle()
+                        }
+                    } else {
+                        if mode == .pro { showProPanel = true }
+                        camera.setControlMode(mode)
+                    }
                 } label: {
                     Text(mode.label)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                        .frame(width: 46, height: 28)
+                        .frame(width: 46, height: 26)
                         .background(camera.controlMode == mode
                                     ? Color.yellow : Color.clear)
                         .foregroundColor(camera.controlMode == mode
@@ -235,7 +280,7 @@ struct ContentView: View {
         .padding(2)
         .background(Color.black.opacity(0.4))
         .clipShape(Capsule())
-        .frame(height: 32)
+        .frame(height: 30)
     }
 
     private func iconButton(systemImage: String? = nil, text: String? = nil,
@@ -291,28 +336,85 @@ struct ContentView: View {
     // 宽度显式 = 传入宽度（屏宽-24），在快门行上方收放，不遮快门。
 
     private func settingsPanel(width: CGFloat, maxContentHeight: CGFloat) -> some View {
+        // 不用 ScrollView：它在 VStack 里只给 maxHeight 时高度会塌成一条空带
+        // （build 6 截图顶部空条就是它）。内容行数固定，直接 VStack 自然高度；
+        // 横屏高度不够时靠外层暂隐镜头/模式行让位（maxContentHeight 保留兼容签名）。
         let innerWidth = width - 20
-        return ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 8) {
-                if camera.mode == .photo {
-                    if camera.creativeMode == .timelapse {
-                        timelapseRow(width: innerWidth)
-                    }
-                    formatRow(width: innerWidth)
-                } else {
-                    videoRows(width: innerWidth)
-                }
-                filterRow(width: innerWidth)
+        return VStack(alignment: .leading, spacing: 8) {
+            panelHeader(title: "设置") {
+                withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
             }
-            .frame(width: innerWidth)
-            .padding(.vertical, 2)
+            if camera.mode == .photo {
+                if camera.creativeMode == .timelapse {
+                    timelapseRow(width: innerWidth)
+                }
+                formatRow(width: innerWidth)
+            } else {
+                videoRows(width: innerWidth)
+            }
+            filterRow(width: innerWidth)
         }
         .frame(width: innerWidth)
-        .frame(maxHeight: maxContentHeight)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.55))
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .simultaneousGesture(panelSwipeDown { showSettings = false })
+    }
+
+    /// 面板标题行：标题 + 明确的「收起」入口（build 6 面板无收起入口被投诉）
+    private func panelHeader(title: String, collapse: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white.opacity(0.85))
+            Spacer(minLength: 0)
+            Button(action: collapse) {
+                HStack(spacing: 2) {
+                    Text("收起")
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundColor(.yellow)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+            }
+        }
+        .frame(height: 24)
+    }
+
+    /// 面板上下滑收起（与滑杆横拖不冲突：只认竖直位移占优的拖动）
+    private func panelSwipeDown(collapse: @escaping () -> Void) -> some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { drag in
+                if drag.translation.height > 32,
+                   drag.translation.height > abs(drag.translation.width) {
+                    withAnimation(.easeInOut(duration: 0.22)) { collapse() }
+                }
+            }
+    }
+
+    /// Pro 面板收起后的小胶囊，点按重新展开
+    private var proCollapsedPill: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                showProPanel = true
+                showSettings = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("Pro 手动")
+                    .font(.system(size: 12, weight: .semibold))
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color.black.opacity(0.45))
+            .clipShape(Capsule())
+        }
     }
 
     // MARK: - 通用小 chip（高 30、字 13）与横滚行（宽度钉死）
@@ -401,20 +503,32 @@ struct ContentView: View {
     // MARK: - 滤镜条：内置滤镜 + 导入的 .cube LUT
 
     private func filterRow(width: CGFloat) -> some View {
-        chipScroll(width: width) {
-            ForEach(PhotoFilter.allCases) { filter in
-                chip(filter.label,
-                     selected: camera.customLUT == nil && camera.filter == filter) {
-                    camera.setFilter(filter, lut: nil)
+        ScrollViewReader { proxy in
+            chipScroll(width: width) {
+                // 导入 LUT 放行首：35 个 chip 时放末尾根本够不到
+                chip("导入 LUT", selected: false) {
+                    showLUTImporter = true
+                }
+                ForEach(PhotoFilter.allCases) { filter in
+                    chip(filter.label,
+                         selected: camera.customLUT == nil && camera.filter == filter) {
+                        camera.setFilter(filter, lut: nil)
+                    }
+                    .id(filter.id)
+                }
+                ForEach(camera.availableLUTs) { lut in
+                    chip(lut.name, selected: camera.customLUT?.id == lut.id) {
+                        camera.setFilter(.none, lut: lut)
+                    }
+                    .id("lut-\(lut.id)")
                 }
             }
-            ForEach(camera.availableLUTs) { lut in
-                chip(lut.name, selected: camera.customLUT?.id == lut.id) {
-                    camera.setFilter(.none, lut: lut)
+            .onAppear {
+                if let lut = camera.customLUT {
+                    proxy.scrollTo("lut-\(lut.id)", anchor: .center)
+                } else {
+                    proxy.scrollTo(camera.filter.id, anchor: .center)
                 }
-            }
-            chip("导入 LUT", selected: false) {
-                showLUTImporter = true
             }
         }
     }
@@ -487,7 +601,7 @@ struct ContentView: View {
 
     private func modeRow(width: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 20) {
+            HStack(spacing: 16) {
                 modeItem("录像", selected: camera.mode == .video) {
                     camera.setMode(.video)
                 }
@@ -556,6 +670,9 @@ struct ContentView: View {
 
     private func proPanel(width: CGFloat, compact: Bool = false) -> some View {
         VStack(spacing: 2) {
+            panelHeader(title: "Pro 手动") {
+                withAnimation(.easeInOut(duration: 0.22)) { showProPanel = false }
+            }
             sliderRow(
                 title: "ISO",
                 valueText: "\(Int(camera.manualISO.rounded()))",
@@ -622,6 +739,7 @@ struct ContentView: View {
         .frame(width: width)
         .background(Color.black.opacity(0.55))
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .simultaneousGesture(panelSwipeDown { showProPanel = false })
     }
 
     private func sliderRow(title: String, valueText: String,
@@ -748,7 +866,12 @@ struct ContentView: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Color.white.opacity(0.15)
+                    ZStack {
+                        Color.white.opacity(0.15)
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.system(size: 16))
+                            .foregroundColor(.white.opacity(0.7))
+                    }
                 }
             }
             .frame(width: 44, height: 44)
@@ -853,7 +976,7 @@ struct ThinSlider: View {
                     .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
                     .offset(x: min(max(0, width * fraction - 8), width - 16))
             }
-            .frame(width: width, height: 24)
+            .frame(width: width, height: 32)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -869,7 +992,7 @@ struct ThinSlider: View {
                     }
             )
         }
-        .frame(height: 24)
+        .frame(height: 32)
     }
 
     private var fractionOfValue: CGFloat {

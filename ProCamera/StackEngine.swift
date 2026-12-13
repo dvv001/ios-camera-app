@@ -90,9 +90,10 @@ enum StackEngine {
     /// 曝光包围融合：三档 -2/0/+2 先按曝光量归一化到中间档
     /// （线性域乘 2^-bias），对齐平均后用色调曲线软压高光，
     /// 不是简单平均（简单平均约 1.75 倍亮度、高光更溢出）。
-    static func stackBracketImages(_ datas: [Data]) -> Data? {
+    static func stackBracketImages(_ datas: [Data], biases actualBiases: [Float] = []) -> Data? {
         guard datas.count >= 2 else { return stackImages(datas) }
-        let biases: [Double] = [-2, 0, 2]
+        // 按实际档位归一化（clamp 后可能不是 -2/0/+2，失败档也不能错位）
+        let biases: [Double] = actualBiases.isEmpty ? [-2, 0, 2] : actualBiases.map(Double.init)
         var frames: [CIImage] = []
         for (index, data) in datas.enumerated() {
             guard let image = decode(data, maxDimension: maxStackDimension) else { continue }

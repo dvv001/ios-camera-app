@@ -129,8 +129,10 @@ final class CameraManager: NSObject, ObservableObject {
     private let movieOutput = AVCaptureMovieFileOutput()
     private let videoDataOutput = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "com.example.procamera.session")
-    private let videoDataQueue = DispatchQueue(label: "com.example.procamera.videodata")
-    private let analysisQueue = DispatchQueue(label: "com.example.procamera.analysis")
+    private let videoDataQueue = DispatchQueue(label: "com.example.procamera.videodata", qos: .userInteractive)
+    private let analysisQueue = DispatchQueue(label: "com.example.procamera.analysis", qos: .userInitiated)
+    /// 滤镜预览独立队列：与直方图/zebra/peaking 分析分开，互不排队阻塞
+    private let previewQueue = DispatchQueue(label: "com.example.procamera.preview", qos: .userInteractive)
 
     private var configured = false
     private var videoInput: AVCaptureDeviceInput?
@@ -144,6 +146,15 @@ final class CameraManager: NSObject, ObservableObject {
     /// capability 的同步副本：@Published 版本经主线程异步发布，sessionQueue 上
     /// attach/switchCamera 需要立即读到，不能等主线程那一跳
     private var probedCapability: DeviceCapability?
+    /// sessionQueue 同步镜像：@Published 经主线程异步发布，sessionQueue 立刻读
+    /// 会拿到上一颗镜头的值（手动对焦/RAW/Live 可用性 stale-read）
+    private var sessionManualFocusSupported = false
+    private var sessionRawAvailable = false
+    private var sessionLivePhotoAvailable = false
+    private var sessionIsFront = false
+    /// 生命周期代际：stop() 递增，权限等异步回调凭代际识别已过期请求
+    private var lifecycleGeneration = 0
+    private var lutImportSequence = 0
 
     // MARK: - 已发布状态（原有）
 
@@ -258,6 +269,8 @@ final class CameraManager: NSObject, ObservableObject {
         var processedData: Data?
         var liveMovieURL: URL?
         var collected: [Data] = []
+        var collectedBiases: [Float] = []
+        var bracketBiases: [Float] = []
         var expectedParts = 1
         var receivedParts = 0
         /// LivePhoto 影片先失败、静态图还没到：留着条目等图到齐后按静态图保存，
@@ -297,14 +310,23 @@ final class CameraManager: NSObject, ObservableObject {
     // videoDataOutput 节流（只在 videoDataQueue 动）
     private var lastMeterTime: TimeInterval = 0
     private var lastAnalysisTime: TimeInterval = 0
+    private var lastPreviewTime: TimeInterval = 0
     private var analysisWasActive = false
     private var previewWasActive = false
     private let analysisLock = NSLock()
     private var analysisInFlight = false
+    private var previewInFlight = false
 
     override init() {
         super.init()
         availableLUTs = FilterEngine.availableLUTs()
+        FilterEngine.prewarmAllZV1()
+        // 冷启动缩略图种子：上次拍的缩略图持久化在 Documents，不再空白方框
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+           let data = try? Data(contentsOf: docs.appendingPathComponent("last-thumbnail.jpg")),
+           let image = UIImage(data: data) {
+            lastThumbnail = image
+        }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(sessionRuntimeError(_:)),
                            name: AVCaptureSession.runtimeErrorNotification, object: session)
@@ -322,6 +344,8 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 生命周期
 
     func start() {
+        lifecycleGeneration += 1
+        let generation = lifecycleGeneration
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             sessionQueue.async { [weak self] in
@@ -330,7 +354,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard let self = self else { return }
+                // 权限弹窗期间已离开页面（stop 递增代际）：不复活会话
+                guard let self = self, self.lifecycleGeneration == generation else { return }
                 if granted {
                     self.sessionQueue.async {
                         self.configureIfNeeded()
@@ -346,6 +371,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func stop() {
+        lifecycleGeneration += 1
         // 离开页面：间隔拍摄先收尾保存，堆栈直接放弃并复位防重入标志
         if isTimelapse { finishTimelapse() }
         if isRecording || recordingTransition {
@@ -490,6 +516,21 @@ final class CameraManager: NSObject, ObservableObject {
         let shutterRange = shutterLo...shutterHi
         let manualFocus = device.isLockingFocusWithCustomLensPositionSupported
             && (lens?.supportsManualFocus ?? true)
+        sessionManualFocusSupported = manualFocus
+        sessionIsFront = device.position == .front
+        // 硬件归一化：界面发布 zoom=1/bias=0，硬件也必须真的归位，
+        // 否则切回曾用过的镜头实际变焦/补偿与界面不一致
+        if (try? device.lockForConfiguration()) != nil {
+            device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, 1)
+            device.setExposureTargetBias(0, completionHandler: nil)
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            device.unlockForConfiguration()
+        }
 
         publish {
             self.currentLensID = device.uniqueID
@@ -522,7 +563,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if controlMode == .pro {
             applyManualExposure(iso: manualISO, shutter: shutterSeconds)
-            if manualFocusSupported { applyManualFocus(position: focusPosition) }
+            if sessionManualFocusSupported { applyManualFocus(position: focusPosition) }
             applyWhiteBalance(temperature: wbTemperature, tint: wbTint, quiet: true)
         } else if let device = currentDevice,
                   (try? device.lockForConfiguration()) != nil {
@@ -549,6 +590,8 @@ final class CameraManager: NSObject, ObservableObject {
     private func refreshCaptureCapabilities() {
         let raw = !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         let live = photoOutput.isLivePhotoCaptureSupported
+        sessionRawAvailable = raw
+        sessionLivePhotoAvailable = live
         // ProRAW 支持与否只有在 photoOutput 已连入会话、接上视频源后查询才有效；
         // CapabilityProbe 阶段查到的恒为 false，这里纠正画像与等级
         let proRAW = photoOutput.isAppleProRAWSupported
@@ -645,7 +688,7 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self = self, let cap = self.probedCapability else { return }
             self.session.beginConfiguration()
-            if self.isFront {
+            if self.sessionIsFront {
                 let back = cap.backLenses.first(where: { $0.label == "1x" })?.device
                     ?? cap.backLenses.first?.device
                 if let back = back { self.attach(device: back) }
@@ -750,9 +793,9 @@ final class CameraManager: NSObject, ObservableObject {
     private func restoreDefaultFormat() {
         guard let device = currentDevice else { return }
         session.beginConfiguration()
+        // 同 format 也要归一化：录像改过的色彩空间/帧时长不能残留到照片模式
         if let format = defaultFormat,
-           device.formats.contains(where: { $0 === format }),
-           device.activeFormat !== format {
+           device.formats.contains(where: { $0 === format }) {
             if (try? device.lockForConfiguration()) != nil {
                 device.activeFormat = format
                 // 照片模式回广色域 P3（进过录像模式不降格为 sRGB）
@@ -775,6 +818,11 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 控制模式与创意模式
 
     func setControlMode(_ newMode: ControlMode) {
+        guard newMode != controlMode else { return }
+        if isStacking || isTimelapse {
+            warn("堆栈/间隔拍摄进行中，暂不能切换自动/Pro。")
+            return
+        }
         publish { self.controlMode = newMode }
         sessionQueue.async { [weak self] in
             guard let self = self, let device = self.currentDevice else { return }
@@ -1077,7 +1125,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func setLivePhoto(_ enabled: Bool) {
-        if isRecording || recordingTransition || isStacking {
+        if isRecording || recordingTransition || isStacking || isTimelapse {
             warn("拍摄进行中，暂不能切换 LivePhoto。")
             return
         }
@@ -1122,6 +1170,12 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 滤镜与 LUT
 
     func setFilter(_ newFilter: PhotoFilter, lut: CustomLUT?) {
+        // 后台预烘焙 cube，点选后首帧不等烘焙；重置预览节流让下一帧立即出图，
+        // 不等 1/24s 窗口（切换迟钝感来源之一）
+        FilterEngine.prewarm(filter: newFilter, lut: lut)
+        analysisLock.lock()
+        lastPreviewTime = 0
+        analysisLock.unlock()
         publish {
             self.filter = newFilter
             self.customLUT = lut
@@ -1133,20 +1187,26 @@ final class CameraManager: NSObject, ObservableObject {
 
     func importLUT(from url: URL) {
         // 文件选择器给的 URL 需要安全作用域访问；解析放全局队列不堵 UI，
-        // 作用域保持到导入完成才释放
+        // 作用域保持到导入完成才释放。序号只认最后一次选择，防并发完成顺序颠倒。
+        lutImportSequence += 1
+        let sequence = lutImportSequence
         let scoped = url.startAccessingSecurityScopedResource()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let self = self else { return }
-            if let lut = try? FilterEngine.importLUT(from: url) {
+            do {
+                let lut = try FilterEngine.importLUT(from: url)
                 let luts = FilterEngine.availableLUTs()
                 self.publish {
                     self.availableLUTs = luts
+                    guard self.lutImportSequence == sequence else { return }
                     self.filter = .none
                     self.customLUT = lut
                 }
-            } else {
-                self.fail("LUT 导入失败：文件不是有效的 .cube LUT。")
+                FilterEngine.prewarm(filter: .none, lut: lut)
+            } catch {
+                // 透传具体原因（非 .cube/过大/1D/尺寸/数据不完整），不统一误报
+                self.fail("LUT 导入失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1493,6 +1553,10 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 拍照分发
 
     func capturePhoto() {
+        if mode != .photo || isRecording || recordingTransition {
+            warn("录像进行中，暂不能拍照。")
+            return
+        }
         if isStacking {
             warn("堆栈/合成进行中，请等它完成。")
             return
@@ -1544,7 +1608,7 @@ final class CameraManager: NSObject, ObservableObject {
         // 显式过滤可防将来启用 ProRAW 后 first 拿到 ProRAW 格式串档
         let bayerType = photoOutput.availableRawPhotoPixelFormatTypes
             .first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
-        if purpose == .normal, config.photoFormat != .heif, rawAvailable,
+        if purpose == .normal, config.photoFormat != .heif, sessionRawAvailable,
            let rawType = bayerType {
             let settings = AVCapturePhotoSettings(
                 rawPixelFormatType: rawType,
@@ -1570,7 +1634,7 @@ final class CameraManager: NSObject, ObservableObject {
                photoOutput.supportedFlashModes.contains(config.flash.settingsMode) {
                 settings.flashMode = config.flash.settingsMode
             }
-            if config.livePhotoEnabled, livePhotoAvailable, photoOutput.isLivePhotoCaptureEnabled {
+            if config.livePhotoEnabled, sessionLivePhotoAvailable, photoOutput.isLivePhotoCaptureEnabled {
                 settings.livePhotoMovieFileURL = FileManager.default.temporaryDirectory
                     .appendingPathComponent(UUID().uuidString)
                     .appendingPathExtension("mov")
@@ -1638,9 +1702,11 @@ final class CameraManager: NSObject, ObservableObject {
             }
         )
         settings.photoQualityPrioritization = AVCapturePhotoOutput.QualityPrioritization.speed
-        pending[settings.uniqueID] = PendingCapture(
+        var bracketEntry = PendingCapture(
             kind: .bracket, filter: config.filter, lut: config.lut, expectedParts: biases.count
         )
+        bracketEntry.bracketBiases = biases
+        pending[settings.uniqueID] = bracketEntry
         schedulePendingTimeout(id: settings.uniqueID)
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
@@ -1716,7 +1782,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 堆栈/包围共用：多帧融合保存（只存融合图），单帧直接存，零帧报错。
     /// 融合是重活，放全局队列，不堵 sessionQueue；isStacking 在融合结束才复位防重入。
     private func fuseAndSave(frames: [Data], label: String, filter: PhotoFilter, lut: CustomLUT?,
-                             isBracket: Bool = false) {
+                             isBracket: Bool = false, bracketBiases: [Float] = []) {
         guard frames.count >= 2 else {
             publish {
                 self.isStacking = false
@@ -1733,7 +1799,7 @@ final class CameraManager: NSObject, ObservableObject {
         publish { self.stackProgress = "\(label)融合中…" }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let fused = isBracket ? StackEngine.stackBracketImages(frames)
+            let fused = isBracket ? StackEngine.stackBracketImages(frames, biases: bracketBiases)
                                   : StackEngine.stackImages(frames)
             self.publish {
                 self.isStacking = false
@@ -1816,6 +1882,8 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func finishTimelapse() {
+        // 防重入：600 帧上限与 stop/切模式并发调用时，第二次会误清合成标志
+        guard isTimelapse else { return }
         timelapseTimer?.invalidate()
         timelapseTimer = nil
         timelapseGeneration += 1
@@ -1890,6 +1958,10 @@ final class CameraManager: NSObject, ObservableObject {
             pending[id] = entry
             completeLivePhotoIfReady(id: id)
         case .bracket:
+            // 档位与数据配对存：某档失败时下标前移，融合归一化不能错位
+            if entry.receivedParts < entry.bracketBiases.count {
+                entry.collectedBiases.append(entry.bracketBiases[entry.receivedParts])
+            }
             entry.collected.append(data)
             entry.receivedParts += 1
             let received = entry.receivedParts
@@ -1898,7 +1970,8 @@ final class CameraManager: NSObject, ObservableObject {
             if entry.receivedParts >= entry.expectedParts {
                 pending.removeValue(forKey: id)
                 fuseAndSave(frames: entry.collected, label: "曝光包围",
-                            filter: entry.filter, lut: entry.lut, isBracket: true)
+                            filter: entry.filter, lut: entry.lut, isBracket: true,
+                            bracketBiases: entry.collectedBiases)
             } else {
                 pending[id] = entry
             }
@@ -1968,7 +2041,8 @@ final class CameraManager: NSObject, ObservableObject {
             if entry.receivedParts >= entry.expectedParts {
                 pending.removeValue(forKey: id)
                 fuseAndSave(frames: entry.collected, label: "曝光包围",
-                            filter: entry.filter, lut: entry.lut, isBracket: true)
+                            filter: entry.filter, lut: entry.lut, isBracket: true,
+                            bracketBiases: entry.collectedBiases)
             } else {
                 pending[id] = entry
                 warn("曝光包围有一档拍摄失败：\(message)")
@@ -2114,10 +2188,21 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func insertRecentPhoto(data: Data) {
         guard let thumb = Self.makeThumbnail(data: data, maxDimension: 400) else { return }
+        persistThumbnail(thumb)
         publish {
             self.lastThumbnail = thumb
             self.recentItems.insert(CapturedItem(kind: .photo(data), thumbnail: thumb), at: 0)
             self.trimRecentItems()
+        }
+    }
+
+    private func persistThumbnail(_ thumb: UIImage) {
+        DispatchQueue.global(qos: .utility).async {
+            guard let docs = FileManager.default.urls(
+                for: .documentDirectory, in: .userDomainMask).first,
+                  let jpeg = thumb.jpegData(compressionQuality: 0.8) else { return }
+            try? jpeg.write(to: docs.appendingPathComponent("last-thumbnail.jpg"),
+                            options: .atomic)
         }
     }
 
@@ -2152,6 +2237,10 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 录像
 
     func toggleRecording() {
+        if isStacking || isTimelapse {
+            warn("堆栈/间隔拍摄进行中，暂不能录像。")
+            return
+        }
         if isRecording {
             sessionQueue.async { [weak self] in self?.movieOutput.stopRecording() }
             return
@@ -2166,8 +2255,14 @@ final class CameraManager: NSObject, ObservableObject {
         recordingTransition = true
         recordingFilter = filter
         recordingLUT = customLUT
+        let generation = lifecycleGeneration
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             guard let self = self else { return }
+            guard self.lifecycleGeneration == generation else {
+                // 权限期间已离开页面：不复活录像，复位过渡标志防卡死
+                self.publish { self.recordingTransition = false }
+                return
+            }
             if !granted {
                 self.warn("麦克风未授权，录像将无声。")
             }
@@ -2203,6 +2298,7 @@ final class CameraManager: NSObject, ObservableObject {
     private func finalizeRecording(fileURL: URL, extraDelete: [URL]) {
         let storedURL = storedCopy(of: fileURL)
         if let thumb = thumbnail(forVideoAt: fileURL) {
+            persistThumbnail(thumb)
             publish {
                 self.lastThumbnail = thumb
                 if let storedURL = storedURL {
@@ -2377,8 +2473,9 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = Date().timeIntervalSince1970
 
-        // 测光表 ~0.25s 节流
-        if now - lastMeterTime >= 0.25 {
+        // 测光表 ~0.25s 节流；只在 Pro 面板显示，自动模式不发布，
+        // 免得每 0.25s 触发整屏 SwiftUI 重算
+        if controlMode == .pro, now - lastMeterTime >= 0.25 {
             lastMeterTime = now
             if let device = currentDevice {
                 let offset = device.exposureTargetOffset
@@ -2410,51 +2507,62 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             previewWasActive = false
             publish { self.filteredPreview = nil }
         }
-        guard wantAnalysis || wantPreview else { return }
-        guard now - lastAnalysisTime >= 0.1 else { return }  // ~10fps
-
-        // 上一帧分析还没跑完就丢这一帧，绝不堆积阻塞回调队列
-        analysisLock.lock()
-        if analysisInFlight {
+        // 分析（直方图/zebra/peaking）~10fps 足够；滤镜预览是取景画面本身，
+        // 必须 ~24fps——build 6 两者共用 0.1s 节流，滤镜预览只有 10fps，
+        // 这就是「滤镜反应慢/卡顿」的根因。两者独立节流、独立队列、独立丢帧。
+        if wantAnalysis, now - lastAnalysisTime >= 0.1 {
+            analysisLock.lock()
+            let busy = analysisInFlight
+            if !busy { analysisInFlight = true }
             analysisLock.unlock()
-            return
-        }
-        analysisInFlight = true
-        analysisLock.unlock()
-
-        lastAnalysisTime = now
-        analysisWasActive = wantAnalysis
-        previewWasActive = wantPreview
-        let zebra = showZebra
-        let peaking = showPeaking
-        analysisQueue.async { [weak self] in
-            guard let self = self else { return }
-            if wantAnalysis {
-                let result = AnalysisEngine.analyze(
-                    pixelBuffer: pixelBuffer, zebra: zebra, peaking: peaking
-                )
-                // 发布前在主线程复查开关：分析期间用户关掉监看时，
-                // 不能把已清除的叠加图又发布回来（之后没人再清）
-                self.publish {
-                    if self.showHistogram { self.histogram = result.histogram }
-                    self.zebraImage = (zebra && self.showZebra) ? result.zebra : nil
-                    self.peakingImage = (peaking && self.showPeaking) ? result.peaking : nil
-                }
-            }
-            if wantPreview {
-                let image = FilterEngine.previewImage(
-                    from: pixelBuffer, filter: currentFilter, lut: currentLUT, maxDimension: 720
-                )
-                // 滤镜已切换/关闭时丢弃这帧旧预览，避免覆盖新状态
-                self.publish {
-                    if self.filter == currentFilter, self.customLUT == currentLUT {
-                        self.filteredPreview = image
+            if !busy {
+                lastAnalysisTime = now
+                analysisWasActive = true
+                let zebra = showZebra
+                let peaking = showPeaking
+                analysisQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let result = AnalysisEngine.analyze(
+                        pixelBuffer: pixelBuffer, zebra: zebra, peaking: peaking
+                    )
+                    // 发布前在主线程复查开关：分析期间用户关掉监看时，
+                    // 不能把已清除的叠加图又发布回来（之后没人再清）
+                    self.publish {
+                        if self.showHistogram { self.histogram = result.histogram }
+                        self.zebraImage = (zebra && self.showZebra) ? result.zebra : nil
+                        self.peakingImage = (peaking && self.showPeaking) ? result.peaking : nil
                     }
+                    self.analysisLock.lock()
+                    self.analysisInFlight = false
+                    self.analysisLock.unlock()
                 }
             }
-            self.analysisLock.lock()
-            self.analysisInFlight = false
-            self.analysisLock.unlock()
+        }
+        if wantPreview, now - lastPreviewTime >= 1.0 / 24.0 {
+            analysisLock.lock()
+            let busy = previewInFlight
+            if !busy { previewInFlight = true }
+            analysisLock.unlock()
+            if !busy {
+                lastPreviewTime = now
+                previewWasActive = true
+                previewQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let image = FilterEngine.previewImage(
+                        from: pixelBuffer, filter: currentFilter, lut: currentLUT,
+                        maxDimension: 720
+                    )
+                    // 滤镜已切换/关闭时丢弃这帧旧预览，避免覆盖新状态
+                    self.publish {
+                        if self.filter == currentFilter, self.customLUT == currentLUT {
+                            self.filteredPreview = image
+                        }
+                    }
+                    self.analysisLock.lock()
+                    self.previewInFlight = false
+                    self.analysisLock.unlock()
+                }
+            }
         }
     }
 }

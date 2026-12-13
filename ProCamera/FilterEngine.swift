@@ -16,6 +16,12 @@ enum PhotoFilter: String, CaseIterable, Identifiable {
     case cool
     case fade
     case noir
+    // ZV1-Custom 26 款（参数见 ZV1Looks.json，MIT，见 ZV1Looks-MIT.txt）
+    case zv1ST, zv1PT, zv1NT, zv1FL, zv1FL2, zv1FL3, zv1IN, zv1SH
+    case zv1ClassicChrome, zv1ClassicNeg, zv1NostalgicNeg, zv1Astia, zv1Velvia
+    case zv1ProNegHi, zv1ProNegStd, zv1Provia, zv1RealaAce, zv1Eterna
+    case zv1BleachBypass, zv1Acros, zv1GRPositive, zv1GRNegative
+    case zv1SigmaPowderBlue, zv1SigmaWarmGold, zv1SigmaForestGreen, zv1SigmaTealOrange
 
     var id: String { rawValue }
 
@@ -30,6 +36,65 @@ enum PhotoFilter: String, CaseIterable, Identifiable {
         case .cool: return "冷调"
         case .fade: return "褪色"
         case .noir: return "黑金"
+        case .zv1ST: return "ST"
+        case .zv1PT: return "PT"
+        case .zv1NT: return "NT"
+        case .zv1FL: return "FL"
+        case .zv1FL2: return "FL2"
+        case .zv1FL3: return "FL3"
+        case .zv1IN: return "IN"
+        case .zv1SH: return "SH"
+        case .zv1ClassicChrome: return "ClassicChrome"
+        case .zv1ClassicNeg: return "ClassicNeg"
+        case .zv1NostalgicNeg: return "NostalgicNeg"
+        case .zv1Astia: return "Astia"
+        case .zv1Velvia: return "Velvia"
+        case .zv1ProNegHi: return "ProNegHi"
+        case .zv1ProNegStd: return "ProNegStd"
+        case .zv1Provia: return "Provia"
+        case .zv1RealaAce: return "RealaAce"
+        case .zv1Eterna: return "Eterna"
+        case .zv1BleachBypass: return "BleachBypass"
+        case .zv1Acros: return "Acros"
+        case .zv1GRPositive: return "GR_Positive"
+        case .zv1GRNegative: return "GR_Negative"
+        case .zv1SigmaPowderBlue: return "Sigma PowderBlue"
+        case .zv1SigmaWarmGold: return "Sigma WarmGold"
+        case .zv1SigmaForestGreen: return "Sigma ForestGreen"
+        case .zv1SigmaTealOrange: return "Sigma Teal&Orange"
+        }
+    }
+
+    /// ZV1Looks.json 里的参数 id；非 ZV1 滤镜为 nil。
+    var zv1LookID: String? {
+        switch self {
+        case .zv1ST: return "zv1m2-st"
+        case .zv1PT: return "zv1m2-pt"
+        case .zv1NT: return "zv1m2-nt"
+        case .zv1FL: return "zv1m2-fl"
+        case .zv1FL2: return "sony-fl2"
+        case .zv1FL3: return "sony-fl3"
+        case .zv1IN: return "zv1m2-in"
+        case .zv1SH: return "zv1m2-sh"
+        case .zv1ClassicChrome: return "fuji-cc"
+        case .zv1ClassicNeg: return "fuji-nc"
+        case .zv1NostalgicNeg: return "fuji-nn"
+        case .zv1Astia: return "fuji-astia"
+        case .zv1Velvia: return "fuji-velvia"
+        case .zv1ProNegHi: return "fuji-pnhi"
+        case .zv1ProNegStd: return "fuji-pnstd"
+        case .zv1Provia: return "fuji-provia"
+        case .zv1RealaAce: return "fuji-reala"
+        case .zv1Eterna: return "fuji-eterna"
+        case .zv1BleachBypass: return "fuji-ebb"
+        case .zv1Acros: return "fuji-acros"
+        case .zv1GRPositive: return "ricoh-gr-pos"
+        case .zv1GRNegative: return "ricoh-gr-neg"
+        case .zv1SigmaPowderBlue: return "sigma-fp2-powder-blue"
+        case .zv1SigmaWarmGold: return "sigma-fp2-warm-gold"
+        case .zv1SigmaForestGreen: return "sigma-fp2-forest-green"
+        case .zv1SigmaTealOrange: return "sigma-fp2-teal-orange"
+        default: return nil
         }
     }
 }
@@ -49,6 +114,19 @@ enum FilterEngine {
     /// cached because preview frames are never reused.
     private static let context: CIContext = {
         let options: [CIContextOption: Any] = [.cacheIntermediates: false]
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
+
+    /// 预览专用 context：8-bit 工作格式，预览是 8-bit 显示没必要半浮点线性
+    /// 全精度（成片仍走上面的全精度 context + P3，不降格）
+    private static let previewContext: CIContext = {
+        let options: [CIContextOption: Any] = [
+            .cacheIntermediates: false,
+            .workingFormat: CIFormat.RGBA8
+        ]
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: options)
         }
@@ -119,7 +197,7 @@ enum FilterEngine {
         let rect = filtered.extent.integral
         // 与成片同一输出色彩空间（Display P3），预览不走样
         guard !rect.isEmpty,
-              let cgImage = context.createCGImage(filtered, from: rect,
+              let cgImage = previewContext.createCGImage(filtered, from: rect,
                                                   format: .RGBA8,
                                                   colorSpace: displayP3 ?? sRGB) else {
             return nil
@@ -175,6 +253,31 @@ enum FilterEngine {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    /// 选中滤镜时后台预烘焙/预解析 cube，避免首帧预览在渲染队列里现烘焙 32^3
+    /// （或现解析大 .cube）造成点选后卡顿/延迟出图。
+    static func prewarm(filter: PhotoFilter, lut: CustomLUT?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let lut = lut {
+                _ = cachedCube(at: lut.url)
+            } else if let lookID = filter.zv1LookID {
+                _ = zv1CubeData(lookID: lookID)
+            } else if filter == .noir {
+                _ = blackGoldCubeData
+            }
+        }
+    }
+
+    /// 启动后空闲时后台预烘焙全部 26 款，之后切换零等待（总耗时零点几秒，
+    /// 只占后台队列）。重复调用无害（已缓存的直接命中）。
+    static func prewarmAllZV1() {
+        DispatchQueue.global(qos: .utility).async {
+            for lookID in zv1Looks.keys {
+                _ = zv1CubeData(lookID: lookID)
+            }
+            _ = blackGoldCubeData
+        }
+    }
+
     // MARK: Built-in filters
 
     private static func applyBuiltIn(_ filter: PhotoFilter, to image: CIImage) -> CIImage {
@@ -221,6 +324,20 @@ enum FilterEngine {
                     filter.setValue(colorSpace, forKey: "inputColorSpace")
                 }
             }
+        default:
+            // ZV1-Custom 26 款：烘焙 cube 与黑金/导入 LUT 同一
+            // CIColorCubeWithColorSpace(sRGB) 通道，预览/成片同源。
+            if let lookID = filter.zv1LookID,
+               let cube = zv1CubeData(lookID: lookID) {
+                return run("CIColorCubeWithColorSpace", on: image) { filter in
+                    filter.setValue(zv1CubeDimension, forKey: "inputCubeDimension")
+                    filter.setValue(cube, forKey: "inputCubeData")
+                    if let colorSpace = sRGB {
+                        filter.setValue(colorSpace, forKey: "inputColorSpace")
+                    }
+                }
+            }
+            return image
         }
     }
 
@@ -332,6 +449,87 @@ enum FilterEngine {
             filter.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
             filter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBiasVector")
         }
+    }
+
+
+    // MARK: ZV1-Custom 26 款滤镜（matrix + gamma96 烘焙）
+
+    // 参数来源：MaxDYF/ZV1-Custom looks/builtin 三包去重 26 款，
+    // 上游 dino2048/ZV-E10-Custom-LUT，MIT 许可（ZV1Looks-MIT.txt）。
+    // 只烘焙 matrix（3x3/1024）→ gamma96（96 点 10bit 曲线，x=i/95
+    // 线性插值）两组：影调与整体色偏的主体。grid_1620（5x9x9 网格）
+    // 与 coef（8 项色度系数）的坐标系/编码上游未公开（grid 为 405 个
+    // 三字节打包值、轴序不明），暂忽略——局部色相微调会有缺失，
+    // 与 ZV-1 同场景对照时以此为准。输入按 sRGB 显示空间近似
+    // （机内是在索尼线性管线后套用），色偏需真机对照校正。
+
+    private struct ZV1Look: Decodable {
+        let id: String
+        let name: String
+        let matrix: [Double]
+        let gamma96: [Double]
+    }
+
+    private static let zv1CubeDimension = 32
+    private static var zv1CubeCache: [String: Data] = [:]
+
+    private static let zv1Looks: [String: ZV1Look] = {
+        guard let url = Bundle.main.url(forResource: "ZV1Looks", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let looks = try? JSONDecoder().decode([ZV1Look].self, from: data) else {
+            return [:]
+        }
+        return Dictionary(uniqueKeysWithValues: looks.map { ($0.id, $0) })
+    }()
+
+    /// 首次选中时烘焙 32^3 cube 并缓存（26 款全量常驻，约 13MB）。
+    private static func zv1CubeData(lookID: String) -> Data? {
+        cacheLock.lock()
+        let cached = zv1CubeCache[lookID]
+        cacheLock.unlock()
+        if let cached = cached { return cached }
+        guard let look = zv1Looks[lookID],
+              look.matrix.count == 9, look.gamma96.count == 96 else { return nil }
+
+        let dimension = zv1CubeDimension
+        var floats: [Float] = []
+        floats.reserveCapacity(dimension * dimension * dimension * 4)
+        for blueIndex in 0..<dimension {
+            for greenIndex in 0..<dimension {
+                for redIndex in 0..<dimension {
+                    let inv = 1.0 / Double(dimension - 1)
+                    let r = Double(redIndex) * inv
+                    let g = Double(greenIndex) * inv
+                    let b = Double(blueIndex) * inv
+                    for row in 0..<3 {
+                        let mixed = (look.matrix[row * 3] * r
+                                     + look.matrix[row * 3 + 1] * g
+                                     + look.matrix[row * 3 + 2] * b) / 1024
+                        floats.append(Float(zv1Gamma(mixed, curve: look.gamma96)))
+                    }
+                    floats.append(1)
+                }
+            }
+        }
+        let data = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+        cacheLock.lock()
+        zv1CubeCache[lookID] = data
+        // 26 款全量常驻：每 cube 512KB，共约 13MB；上限 6 时来回刷滤镜
+        // 回头必然重烘焙，「每个滤镜第一次都慢」反复发生
+        while zv1CubeCache.count > 26,
+              let victim = zv1CubeCache.keys.first(where: { $0 != lookID }) {
+            zv1CubeCache.removeValue(forKey: victim)
+        }
+        cacheLock.unlock()
+        return data
+    }
+
+    private static func zv1Gamma(_ value: Double, curve: [Double]) -> Double {
+        let clamped = min(max(value, 0), 1)
+        let x = clamped * 95
+        let index = min(Int(x), 94)
+        let fraction = x - Double(index)
+        return (curve[index] * (1 - fraction) + curve[index + 1] * fraction) / 1023
     }
 
     // MARK: LUT (.cube) support

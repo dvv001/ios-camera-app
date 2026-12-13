@@ -127,6 +127,10 @@ struct CapturedDetailView: View {
                 decodedImage = UIImage(data: data)
             }
         }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
         .sheet(isPresented: $showFilterSheet) {
             filterSheet
         }

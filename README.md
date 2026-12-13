@@ -1,7 +1,7 @@
 # ProCamera for iOS
 
 由 Android 版 ProCamera（Kotlin + Camera2 分层骨架）移植而来的 iOS 版本：
-Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 6），
+Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 7），
 最低系统 iOS 16。
 
 > **验证状态（诚实标注）：v2 尚未真机验证。** 本机无 Swift 工具链，
@@ -66,6 +66,43 @@ Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 6
 本地构建（有 Mac 时）：`brew install xcodegen && xcodegen generate` 后用 Xcode 打开。
 
 ## 验收清单（真机，逐项打勾后才算 v2 可用）
+
+### build 7 打包前全量抓 Bug 修复（2026-12-13，用户真机反馈后）
+
+- [ ] 真全屏：上下无黑边、控件恢复正常尺寸（根因是缺 UILaunchScreen
+      导致 iOS 兼容模式 letterbox+整体放大，已在 project.yml 补空 dict；
+      打包后核 IPA 内 Info.plist 有 UILaunchScreen 键）
+- [ ] 菜单收得回：设置/Pro 面板都有「收起」钮+下滑收起；再点 Pro 胶囊
+      收/展手动面板；点预览区收设置；设置与 Pro 互斥不同开占半屏
+- [ ] 设置面板展开有内容（不再是空条）、横屏展开不溢出不叠压
+- [ ] 滤镜不卡：预览约 24fps（原被节流 10fps 且与分析同队列）、
+      点选滤镜立即出图、26 款来回切换无首次烘焙卡顿
+- [ ] 缩略图冷启动有上次照片（无则图标占位，不再空白方框）；
+      点按对焦有黄框反馈；直方图未出帧时不显示空盒
+- [ ] 滤镜行「导入 LUT」在行首、打开设置自动滚到当前滤镜；
+      导入失败提示具体原因
+- [ ] 录像中不能拍照/切自动Pro、堆栈间隔中不能录像、间隔合成不被误清；
+      切镜头后变焦/补偿/对焦点归位与界面一致
+
+### build 7 ZV1-Custom 26 款滤镜（2026-12-13，用户批准移植）
+
+参数来源 MaxDYF/ZV1-Custom looks/builtin 三包去重 26 款（上游
+dino2048/ZV-E10-Custom-LUT，MIT，见 ProCamera/ZV1Looks-MIT.txt），
+参数存 ProCamera/ZV1Looks.json（约 13KB），首次选中时烘焙 32^3 cube
+进缓存（上限 6）。只烘焙 matrix+gamma96；grid_1620/coef 坐标系
+上游未公开，暂忽略，局部色相微调与 ZV-1 会有差异。
+
+- [ ] 滤镜横滚在原 8 款后出现 26 款：ST/PT/NT/FL/FL2/FL3/IN/SH、
+      ClassicChrome/ClassicNeg/NostalgicNeg/Astia/Velvia/ProNegHi/
+      ProNegStd/Provia/RealaAce/Eterna/BleachBypass/Acros、
+      GR_Positive/GR_Negative、Sigma PowderBlue/WarmGold/
+      ForestGreen/Teal&Orange，逐个能选、chip 高 30 字 13 不溢出
+- [ ] 选中后预览实时变色（首次选中烘焙无明显卡顿），切回原图恢复
+- [ ] 拍照成片与预览一致；画廊里同一照片套 26 款另存正常；
+      录像套滤镜导出正常
+- [ ] 与 ZV-1 同场景同滤镜对照（如 ClassicChrome）：影调/整体色偏
+      接近，记录色偏方向（偏绿/高光贴顶等）供下一版校正
+- [ ] 导入 .cube LUT 与原 8 款（含黑金）不受影响
 
 ### build 6 正常相机布局（2026-12-13，用户否决 build 5 后照 iOS 原生相机/Halide 重做）
 

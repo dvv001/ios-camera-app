@@ -53,7 +53,8 @@ enum AnalysisEngine {
         }
         let rect = scaled.extent.integral
         guard !rect.isEmpty,
-              let cgImage = context.createCGImage(scaled, from: rect) else {
+              let cgImage = context.createCGImage(scaled, from: rect, format: .RGBA8,
+                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else {
             return empty
         }
 

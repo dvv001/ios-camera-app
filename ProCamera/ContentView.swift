@@ -1,1016 +1,1117 @@
-import SwiftUI
-import UniformTypeIdentifiers
+import SpriteKit
 
-/// 主界面 —— 对应 Android 版 ui 层（MainActivity + CameraViewModel）：
-/// 只认 CameraManager 发布的接口与状态，不直接碰 AVCaptureSession 细节。
-///
-/// 布局（2.0 build 6，照 iOS 原生相机 / Halide 重做）：
-/// - 根 GeometryReader 尊重 safeArea 读真实 insets（build 8 修：
-///   GeometryReader 自己 ignoresSafeArea 时 safeAreaInsets 全为 0，
-///   顶部控件钻到状态栏底下）；预览按 safeArea+insets 算整屏尺寸
-///   并反向偏移铺满，控件层留在 safeArea 内。叠加图显式 frame
-///   整屏并 clipped，不让 scaledToFill 撑大 ZStack（build 5 根因）。
-/// - 控件全部小尺寸写死 pt + 固定字号 .system(size:)，并锁
-///   dynamicTypeSize(.medium)，不受系统大字体放大。
-/// - 不用系统 Picker/Slider/Toggle/Stepper（原生尺寸大、滑杆头巨型），
-///   全部自绘小胶囊 / 细滑杆（轨道 4pt、滑块头 16pt）。
-/// - 竖屏自上而下：顶部小图标行 → (设置面板) → (Pro 面板) → EV 细条 →
-///   镜头小胶囊 → 模式小字横滚（选中黄色）→ 快门行。面板在快门行上方
-///   收放，展开不遮快门；所有悬浮层宽度 = 屏宽 - 24，左右各留 12。
-/// - 横屏：左侧控制列 + 右侧快门列（快门靠右居中），同样不溢出。
-struct ContentView: View {
-    @StateObject private var camera = CameraManager()
-    @State private var showGallery = false
-    @State private var showLUTImporter = false
-    @State private var showSettings = false
-    @State private var showProPanel = true
-    @State private var pinchBase: CGFloat = 1
-    @State private var focusBoxPoint: CGPoint?
-    @State private var focusBoxToken = 0
+// Parachute Panic 移植：逻辑参数取自反编译 C#（GameScene.cs / G.cs），
+// 坐标沿用原游戏左上原点 480x800，渲染时翻转 y。
+struct StageDef {
+    var duoShip: Bool
+    var bigShip: Bool
+    var movingShip: Bool
+    var jumperCount: Int
+    var closedMin: Int
+    var closedMax: Int
+    var scoreNext: Int
+    var ufo: Bool
+    var cloud: Bool
+    var helicopter: Bool
+    var shortDelay: Bool
+    var doodler: Bool
+}
 
-    var body: some View {
-        // 注意：GeometryReader 不能自己 ignoresSafeArea——那样 geo.safeAreaInsets
-        // 全为 0，控件层顶部边距失效、钻到状态栏底下（build 7 真机问题）。
-        // 正确做法：GeometryReader 尊重 safeArea 读真实 insets，
-        // 预览按「safeArea 尺寸 + insets」算整屏尺寸并反向偏移铺满，
-        // 控件层留在 safeArea 内。
-        GeometryReader { geo in
-            let insets = geo.safeAreaInsets
-            let fullSize = CGSize(width: geo.size.width + insets.leading + insets.trailing,
-                                  height: geo.size.height + insets.top + insets.bottom)
-            let landscape = fullSize.width > fullSize.height
-            ZStack {
-                Color.black
-                    .frame(width: fullSize.width, height: fullSize.height)
-                    .offset(x: -insets.leading, y: -insets.top)
-                previewArea(size: fullSize)
-                    .offset(x: -insets.leading, y: -insets.top)
-                if landscape {
-                    landscapeOverlay(size: geo.size, insets: insets)
-                } else {
-                    portraitOverlay(size: geo.size, insets: insets)
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .onAppear { camera.setInterfaceLandscape(landscape) }
-            .onChange(of: landscape) { camera.setInterfaceLandscape($0) }
-        }
-        .dynamicTypeSize(.medium)
-        .preferredColorScheme(.dark)
-        .onAppear { camera.start() }
-        .onChange(of: camera.currentLensID) { _ in pinchBase = 1 }
-        .onDisappear { camera.stop() }
-        .alert("提示", isPresented: noticeBinding) {
-            Button("好") { camera.notice = nil }
-        } message: {
-            Text(camera.notice ?? "")
-        }
-        .sheet(isPresented: $showGallery) {
-            GalleryView(items: camera.recentItems)
-        }
-        .fileImporter(
-            isPresented: $showLUTImporter,
-            allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data]
-        ) { result in
-            switch result {
-            case .success(let url):
-                camera.importLUT(from: url)
-            case .failure:
-                camera.notice = "LUT 文件选择失败，请重试。"
-            }
-        }
+enum JumperState { case launching, closed, opening, open, landing, dying, done }
+
+final class Jumper {
+    let node = SKSpriteNode()
+    var x: CGFloat
+    var y: CGFloat
+    var state: JumperState = .launching
+    var timer: TimeInterval = 0
+    var risk = false
+    var frantic = false
+    var windDir = CGPoint.zero
+    var windCoeff: CGFloat = 0
+    var windTime: TimeInterval = 0
+    var windBoostTime: TimeInterval = 0
+    var sharkSummoned = false
+    init(x: CGFloat, y: CGFloat) { self.x = x; self.y = y }
+}
+
+enum EnemyKind { case helicopter, cloud, ufo, stork, fish, doodler }
+
+final class Enemy {
+    let kind: EnemyKind
+    let node = SKSpriteNode()
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var vx: CGFloat = 0
+    var hp: Int = 5
+    var timer: TimeInterval = 0
+    var phase: Int = 0
+    var target: Jumper?
+    var loaded = true
+    var extraNode: SKSpriteNode?
+    init(kind: EnemyKind) { self.kind = kind }
+}
+
+final class GameScene: SKScene {
+    private let easy: Bool
+    private var stages: [StageDef] = []
+    private var stageIndex = 0
+    private var score = 0
+    private var lives = 5
+    private var maxLives = 5
+    private var bestScore = 0
+    private var lastTime: TimeInterval = 0
+    private var gameOver = false
+    private var pausedGame = false
+
+    private var jumpers: [Jumper] = []
+    private var enemies: [Enemy] = []
+    private var shipNodes: [(node: SKSpriteNode, smoke: SKSpriteNode)] = []
+    private var shipCenters: [CGFloat] = []
+
+    private var planeNode: SKSpriteNode?
+    private var planeX: CGFloat = 0
+    private var jumpPoints: [CGFloat] = []
+    private var closedFlags: [Bool] = []
+    private var waveActive = false
+    private var waveDelay: TimeInterval = 1.0
+
+    private var enemyTimers: [EnemyKind: TimeInterval] = [:]
+    private var warnings: [(kind: EnemyKind, node: SKSpriteNode, time: TimeInterval, fromLeft: Bool)] = []
+
+    private var scoreLabel: SKLabelNode!
+    private var livesLabel: SKLabelNode!
+    private var stageLabel: SKLabelNode!
+    private var overlayNode: SKNode?
+    private var touchStart: CGPoint?
+    private var touchStartTime: TimeInterval = 0
+
+    // 素材（帧数见原 GameScene.cs:716-773）
+    private lazy var texClosed = Tex("skydiver-closed", frames: 2)
+    private lazy var texClosedFrantic = Tex("skydiver-closed-frantic", frames: 3)
+    private lazy var texOpening = Tex("skydiver-opening", frames: 9)
+    private lazy var texOpen = Tex("skydiver-open", frames: 18)
+    private lazy var texOpenFrantic = Tex("skydiver-open-frantic", frames: 4)
+    private lazy var texLaunch = Tex("skydiver-launch", frames: 3)
+    private lazy var texLanding = Tex("skydiver-open-landing", frames: 11)
+    private lazy var texShark = Tex("shark", frames: 27, perRow: 7)
+    private lazy var texSplash = Tex("splash", frames: 7)
+    private lazy var texBlood = Tex("blood", frames: 7)
+    private lazy var texWind = Tex("wind", frames: 16, perRow: 8)
+
+    init(size: CGSize, easy: Bool) {
+        self.easy = easy
+        super.init(size: size)
+        stages = easy ? GameScene.easyStages : GameScene.normalStages
+        let key = easy ? "maxLivesEasy" : "maxLivesNormal"
+        maxLives = max(5, UserDefaults.standard.integer(forKey: key))
+        lives = maxLives
+        bestScore = UserDefaults.standard.integer(forKey: easy ? "bestScoreEasy" : "bestScoreNormal")
     }
 
-    // MARK: - 预览区：显式整屏 frame，叠加图同样钉死尺寸，绝不撑大布局
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func previewArea(size: CGSize) -> some View {
-        ZStack {
-            CameraPreview(session: camera.session,
-                          orientation: camera.captureOrientation) { point, layerPoint in
-                // 点预览区收起设置面板（对焦照常），面板不再只能靠顶部小钮收
-                if showSettings {
-                    withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
-                }
-                focusBoxPoint = layerPoint
-                focusBoxToken += 1
-                let token = focusBoxToken
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    if focusBoxToken == token { focusBoxPoint = nil }
-                }
-                camera.focusAndExpose(at: point)
-            }
-            .frame(width: size.width, height: size.height)
-            .gesture(pinchGesture)
+    static let normalStages: [StageDef] = [
+        .init(duoShip: false, bigShip: true,  movingShip: false, jumperCount: 1, closedMin: 1, closedMax: 1, scoreNext: 1,   ufo: false, cloud: false, helicopter: false, shortDelay: true,  doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: false, jumperCount: 3, closedMin: 2, closedMax: 2, scoreNext: 4,   ufo: false, cloud: false, helicopter: true,  shortDelay: true,  doodler: false),
+        .init(duoShip: true,  bigShip: false, movingShip: false, jumperCount: 3, closedMin: 2, closedMax: 3, scoreNext: 10,  ufo: true,  cloud: false, helicopter: true,  shortDelay: true,  doodler: true),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 3, closedMin: 2, closedMax: 3, scoreNext: 19,  ufo: true,  cloud: true,  helicopter: false, shortDelay: true,  doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 3, closedMin: 1, closedMax: 3, scoreNext: 30,  ufo: false, cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 4, closedMin: 1, closedMax: 3, scoreNext: 45,  ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 4, closedMin: 1, closedMax: 3, scoreNext: 65,  ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: true,  bigShip: false, movingShip: true,  jumperCount: 4, closedMin: 2, closedMax: 3, scoreNext: 90,  ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: true,  bigShip: false, movingShip: true,  jumperCount: 5, closedMin: 2, closedMax: 4, scoreNext: 120, ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: false, movingShip: false, jumperCount: 5, closedMin: 2, closedMax: 5, scoreNext: 150, ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: true),
+        .init(duoShip: false, bigShip: false, movingShip: true,  jumperCount: 5, closedMin: 2, closedMax: 5, scoreNext: -1,  ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false)
+    ]
 
-            if let filtered = camera.filteredPreview {
-                OverlayImageView(image: filtered, opacity: 1, size: size)
-            }
-            if camera.showZebra, let zebra = camera.zebraImage {
-                OverlayImageView(image: zebra, opacity: 0.55, size: size)
-            }
-            if camera.showPeaking, let peaking = camera.peakingImage {
-                OverlayImageView(image: peaking, opacity: 0.8, size: size)
-            }
-            if let focusBoxPoint {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(Color.yellow, lineWidth: 1.5)
-                    .frame(width: 64, height: 64)
-                    .position(focusBoxPoint)
-                    .allowsHitTesting(false)
-            }
-            if camera.showGrid {
-                GridOverlay()
-                    .frame(width: size.width, height: size.height)
-                    .allowsHitTesting(false)
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        .clipped()
+    static let easyStages: [StageDef] = [
+        .init(duoShip: false, bigShip: true,  movingShip: false, jumperCount: 1, closedMin: 1, closedMax: 1, scoreNext: 1,   ufo: false, cloud: false, helicopter: false, shortDelay: true,  doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: false, jumperCount: 2, closedMin: 1, closedMax: 1, scoreNext: 4,   ufo: false, cloud: false, helicopter: false, shortDelay: true,  doodler: false),
+        .init(duoShip: true,  bigShip: false, movingShip: false, jumperCount: 3, closedMin: 2, closedMax: 2, scoreNext: 10,  ufo: false, cloud: true,  helicopter: false, shortDelay: true,  doodler: true),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 3, closedMin: 2, closedMax: 3, scoreNext: 19,  ufo: false, cloud: false, helicopter: true,  shortDelay: true,  doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 3, closedMin: 1, closedMax: 3, scoreNext: 30,  ufo: true,  cloud: false, helicopter: false, shortDelay: true,  doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 3, closedMin: 2, closedMax: 2, scoreNext: 45,  ufo: false, cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 4, closedMin: 2, closedMax: 3, scoreNext: 65,  ufo: true,  cloud: false, helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: true,  movingShip: true,  jumperCount: 4, closedMin: 2, closedMax: 3, scoreNext: 90,  ufo: true,  cloud: true,  helicopter: false, shortDelay: false, doodler: false),
+        .init(duoShip: true,  bigShip: false, movingShip: false, jumperCount: 4, closedMin: 2, closedMax: 4, scoreNext: 120, ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false),
+        .init(duoShip: false, bigShip: false, movingShip: false, jumperCount: 5, closedMin: 2, closedMax: 5, scoreNext: 150, ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: true),
+        .init(duoShip: false, bigShip: false, movingShip: true,  jumperCount: 5, closedMin: 2, closedMax: 5, scoreNext: -1,  ufo: true,  cloud: true,  helicopter: true,  shortDelay: false, doodler: false)
+    ]
+
+    private var stage: StageDef { stages[stageIndex] }
+
+    override func didMove(to view: SKView) {
+        backgroundColor = .white
+        addPaperBackground()
+        AudioManager.shared.playMusic("music-ingame")
+        buildWater()
+        buildShips()
+        buildHUD()
+        resetEnemyTimers()
     }
 
-    // MARK: - 竖屏悬浮层
-
-    private func portraitOverlay(size: CGSize, insets: EdgeInsets) -> some View {
-        let contentWidth = size.width - 24
-        return VStack(spacing: 8) {
-            topRow(width: contentWidth)
-            statusBanner
-            if camera.showHistogram && !camera.histogram.isEmpty {
-                HStack {
-                    HistogramView(bins: camera.histogram)
-                    Spacer(minLength: 0)
-                }
-                .frame(width: contentWidth)
-            }
-            Spacer(minLength: 0)
-            if showSettings {
-                settingsPanel(width: contentWidth, maxContentHeight: 168)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            if camera.controlMode == .pro {
-                if showProPanel {
-                    proPanel(width: contentWidth)
-                } else {
-                    proCollapsedPill
-                }
-            }
-            if camera.controlMode == .auto {
-                evRow(width: contentWidth)
-            }
-            lensRow
-            modeRow(width: contentWidth)
-            shutterRow(width: contentWidth)
-        }
-        // size 已是 safeArea 尺寸，顶部只需再留 8pt 呼吸边距，
-        // 不要再加 insets.top（会双重计数、把控件压下去）
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .frame(width: size.width, height: size.height)
+    private func buildWater() {
+        let tex = Tex("water", frames: 2)
+        let water = tex.node()
+        water.anchorPoint = CGPoint(x: 0, y: 1)
+        water.position = CGPoint(x: -236, y: ppY(726))
+        water.zPosition = 20
+        addChild(water)
+        tex.animate(water, fps: 12)
+        water.run(.repeatForever(.sequence([
+            .moveBy(x: 236, y: 0, duration: 3),
+            .moveBy(x: -236, y: 0, duration: 3)
+        ])))
     }
 
-    // MARK: - 横屏悬浮层：左控制列 + 右快门列
-
-    private func landscapeOverlay(size: CGSize, insets: EdgeInsets) -> some View {
-        let shutterColumnWidth: CGFloat = 86
-        // size 已扣除左右刘海/Home 条 safeArea，不再重复减 insets
-        let leftWidth = size.width - 12 - 8 - shutterColumnWidth - 8
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(spacing: 4) {
-                topRow(width: leftWidth)
-                statusBanner
-                if camera.showHistogram && !camera.histogram.isEmpty {
-                    HStack {
-                        HistogramView(bins: camera.histogram)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(width: leftWidth)
-                }
-                Spacer(minLength: 0)
-                if showSettings {
-                    settingsPanel(width: leftWidth, maxContentHeight: 76)
-                        .transition(.opacity)
-                }
-                // 横屏高度有限：设置面板展开时暂隐 Pro/EV，防上下溢出叠压
-                if !showSettings {
-                    if camera.controlMode == .pro {
-                        if showProPanel {
-                            proPanel(width: leftWidth, compact: true)
-                        } else {
-                            proCollapsedPill
-                        }
-                    }
-                    if camera.controlMode == .auto {
-                        evRow(width: leftWidth)
-                    }
-                }
-                // 横屏高度有限：展开设置时暂隐镜头/模式行，防上下溢出
-                if !showSettings {
-                    lensRow
-                    modeRow(width: leftWidth)
-                }
-            }
-            .frame(width: leftWidth)
-            .frame(maxHeight: size.height - 12)
-            .clipped()
-
-            VStack(spacing: 18) {
-                thumbnail
-                shutterButton
-                flipButton
-            }
-            .frame(width: shutterColumnWidth)
+    private func buildShips() {
+        for pair in shipNodes { pair.node.removeFromParent(); pair.smoke.removeFromParent() }
+        shipNodes = []
+        let tex = Tex(stage.bigShip ? "ship-big" : "ship-small", frames: 2)
+        let smokeTex = Tex("ship-smoke", frames: 12)
+        let w = tex.frameSize.width
+        var centers: [CGFloat]
+        if stage.duoShip {
+            let gap = (480 - 2 * w) / 2
+            centers = [gap / 2 + w / 2, 480 - gap / 2 - w / 2]
+        } else {
+            centers = [240]
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
-        .frame(width: size.width, height: size.height)
-    }
-
-    // MARK: - 顶部小图标行：自动/Pro 小胶囊 + 闪光/网格/监看/设置（30pt 圆钮）
-
-    private func topRow(width: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            controlModeCapsule
-            Spacer(minLength: 4)
-            if camera.hasFlash && camera.mode == .photo {
-                iconButton(systemImage: camera.flash.iconName,
-                           isOn: camera.flash != .off) {
-                    camera.flash = camera.flash.next
-                }
-            }
-            iconButton(systemImage: "grid", isOn: camera.showGrid) {
-                camera.showGrid.toggle()
-            }
-            iconButton(systemImage: "chart.bar", isOn: camera.showHistogram) {
-                camera.showHistogram.toggle()
-            }
-            iconButton(text: "Z", isOn: camera.showZebra) {
-                camera.showZebra.toggle()
-            }
-            iconButton(systemImage: "scope", isOn: camera.showPeaking) {
-                camera.showPeaking.toggle()
-            }
-            iconButton(systemImage: "slider.horizontal.3", isOn: showSettings) {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    showSettings.toggle()
-                    // 设置与 Pro 面板互斥：同开占半屏以上（build6 投诉链条）
-                    if showSettings { showProPanel = false }
-                }
-            }
+        if stage.movingShip {
+            centers += centers.map { $0 + 480 }
         }
-        .frame(width: width, height: 30)
-    }
-
-    private var controlModeCapsule: some View {
-        HStack(spacing: 0) {
-            ForEach(ControlMode.allCases) { mode in
-                Button {
-                    if mode == .pro && camera.controlMode == .pro {
-                        // 已在 Pro 时再点 Pro = 收起/展开手动面板
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            showProPanel.toggle()
-                        }
-                    } else {
-                        if mode == .pro { showProPanel = true }
-                        camera.setControlMode(mode)
-                    }
-                } label: {
-                    Text(mode.label)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                        .frame(width: 46, height: 26)
-                        .background(camera.controlMode == mode
-                                    ? Color.yellow : Color.clear)
-                        .foregroundColor(camera.controlMode == mode
-                                         ? .black : .white)
-                        .clipShape(Capsule())
-                }
-            }
-        }
-        .padding(2)
-        .background(Color.black.opacity(0.4))
-        .clipShape(Capsule())
-        .frame(height: 30)
-    }
-
-    private func iconButton(systemImage: String? = nil, text: String? = nil,
-                            isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Group {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .medium))
-                } else {
-                    Text(text ?? "")
-                        .font(.system(size: 14, weight: .bold))
-                }
-            }
-            .frame(width: 30, height: 30)
-            .background(Circle().fill(isOn ? Color.yellow
-                                           : Color.black.opacity(0.4)))
-            .foregroundColor(isOn ? .black : .white)
+        shipCenters = centers
+        for center in centers {
+            let ship = tex.node()
+            ship.anchorPoint = CGPoint(x: 0.5, y: 0)
+            ship.position = CGPoint(x: center, y: ppY(750))
+            ship.zPosition = 0
+            addChild(ship)
+            tex.animate(ship, fps: 12)
+            let smoke = smokeTex.node()
+            smoke.position = CGPoint(x: center + (stage.bigShip ? 110 : 67) - w / 2, y: ppY(750 - 84))
+            smoke.zPosition = 1
+            addChild(smoke)
+            smokeTex.animate(smoke, fps: 12)
+            shipNodes.append((ship, smoke))
         }
     }
 
-    // MARK: - 状态横幅：堆栈合成 / 间隔拍摄进度
-
-    @ViewBuilder
-    private var statusBanner: some View {
-        if camera.isStacking {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .accentColor(.yellow)
-                Text(camera.stackProgress ?? "合成中…")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(Color.black.opacity(0.5))
-            .clipShape(Capsule())
-        } else if camera.isTimelapse {
-            Text("间隔拍摄中 · 已拍 \(camera.timelapseCount) 张")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .background(Color.black.opacity(0.5))
-                .clipShape(Capsule())
-        }
+    private func shipLandingZone(center: CGFloat) -> ClosedRange<CGFloat> {
+        let w: CGFloat = stage.bigShip ? 253 : 171
+        let start = center - w / 2 + (stage.bigShip ? 8 : 6)
+        let width: CGFloat = stage.bigShip ? 239 : 158
+        return start...(start + width)
     }
 
-    // MARK: - 次级设置面板：格式/Live/滤镜/视频规格/防抖/导入 LUT
-    // 宽度显式 = 传入宽度（屏宽-24），在快门行上方收放，不遮快门。
-
-    private func settingsPanel(width: CGFloat, maxContentHeight: CGFloat) -> some View {
-        // 不用 ScrollView：它在 VStack 里只给 maxHeight 时高度会塌成一条空带
-        // （build 6 截图顶部空条就是它）。内容行数固定，直接 VStack 自然高度；
-        // 横屏高度不够时靠外层暂隐镜头/模式行让位（maxContentHeight 保留兼容签名）。
-        let innerWidth = width - 20
-        return VStack(alignment: .leading, spacing: 8) {
-            panelHeader(title: "设置") {
-                withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
-            }
-            if camera.mode == .photo {
-                if camera.creativeMode == .timelapse {
-                    timelapseRow(width: innerWidth)
-                }
-                formatRow(width: innerWidth)
-            } else {
-                videoRows(width: innerWidth)
-            }
-            filterRow(width: innerWidth)
-        }
-        .frame(width: innerWidth)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.55))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .simultaneousGesture(panelSwipeDown { showSettings = false })
+    private func buildHUD() {
+        scoreLabel = makeLabel(size: 30, x: 16, y: 44, align: .left)
+        livesLabel = makeLabel(size: 26, x: 16, y: 84, align: .left)
+        stageLabel = makeLabel(size: 24, x: 464, y: 44, align: .right)
+        let pause = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        pause.text = "❚❚"
+        pause.fontSize = 30
+        pause.fontColor = .black
+        pause.name = "pause"
+        pause.position = CGPoint(x: 448, y: ppY(92))
+        pause.zPosition = 100
+        addChild(pause)
+        updateHUD()
     }
 
-    /// 面板标题行：标题 + 明确的「收起」入口（build 6 面板无收起入口被投诉）
-    private func panelHeader(title: String, collapse: @escaping () -> Void) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(0.85))
-            Spacer(minLength: 0)
-            Button(action: collapse) {
-                HStack(spacing: 2) {
-                    Text("收起")
-                        .font(.system(size: 12, weight: .semibold))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .foregroundColor(.yellow)
-                .frame(height: 24)
-                .contentShape(Rectangle())
-            }
-        }
-        .frame(height: 24)
+    private func makeLabel(size: CGFloat, x: CGFloat, y: CGFloat,
+                           align: SKLabelHorizontalAlignmentMode) -> SKLabelNode {
+        let label = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        label.fontSize = size
+        label.fontColor = .black
+        label.horizontalAlignmentMode = align
+        label.position = CGPoint(x: x, y: ppY(y))
+        label.zPosition = 100
+        addChild(label)
+        return label
     }
 
-    /// 面板上下滑收起（与滑杆横拖不冲突：只认竖直位移占优的拖动）
-    private func panelSwipeDown(collapse: @escaping () -> Void) -> some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { drag in
-                if drag.translation.height > 32,
-                   drag.translation.height > abs(drag.translation.width) {
-                    withAnimation(.easeInOut(duration: 0.22)) { collapse() }
-                }
-            }
-    }
-
-    /// Pro 面板收起后的小胶囊，点按重新展开
-    private var proCollapsedPill: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                showProPanel = true
-                showSettings = false
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text("Pro 手动")
-                    .font(.system(size: 12, weight: .semibold))
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 10, weight: .bold))
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(Color.black.opacity(0.45))
-            .clipShape(Capsule())
-        }
-    }
-
-    // MARK: - 通用小 chip（高 30、字 13）与横滚行（宽度钉死）
-
-    private func chip(_ title: String, selected: Bool, disabled: Bool = false,
-                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 11)
-                .frame(height: 30)
-                .background(selected ? Color.yellow : Color.white.opacity(0.14))
-                .foregroundColor(selected ? .black : .white)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(
-                    Color.white.opacity(selected ? 0 : 0.35), lineWidth: 1))
-                .opacity(disabled ? 0.35 : 1)
-        }
-        .disabled(disabled)
-    }
-
-    private func chipScroll<Content: View>(width: CGFloat,
-                                           @ViewBuilder content: () -> Content) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                content()
-            }
-            .padding(.horizontal, 1)
-        }
-        .frame(width: width, height: 32)
-    }
-
-    // MARK: - 照片格式 / Live Photo（Live 用 chip 开关，不用巨型 Toggle）
-
-    private func formatRow(width: CGFloat) -> some View {
-        chipScroll(width: width) {
-            ForEach(PhotoFormatOption.allCases) { format in
-                let needsRaw = format != .heif
-                chip(
-                    needsRaw && !camera.rawAvailable
-                        ? "\(format.label) 不支持" : format.label,
-                    selected: camera.photoFormat == format,
-                    disabled: needsRaw && !camera.rawAvailable
-                ) {
-                    camera.setPhotoFormat(format)
-                }
-            }
-            if camera.livePhotoAvailable {
-                chip("Live", selected: camera.livePhotoEnabled) {
-                    camera.setLivePhoto(!camera.livePhotoEnabled)
-                }
-            }
-        }
-    }
-
-    // MARK: - 视频规格 / 防抖 / 180° 快门
-
-    private func videoRows(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            chipScroll(width: width) {
-                ForEach(camera.availableVideoSpecs) { spec in
-                    chip(spec.label, selected: camera.videoSpec == spec) {
-                        camera.setVideoSpec(spec)
-                    }
-                }
-            }
-            chipScroll(width: width) {
-                ForEach(StabilizationOption.allCases) { option in
-                    chip("防抖·\(option.label)",
-                         selected: camera.stabilization == option) {
-                        camera.setStabilization(option)
-                    }
-                }
-                if camera.controlMode == .pro {
-                    chip("180°快门", selected: false) {
-                        camera.apply180Shutter()
-                    }
-                }
-            }
-        }
-        .frame(width: width)
-    }
-
-    // MARK: - 滤镜条：内置滤镜 + 导入的 .cube LUT
-
-    private func filterRow(width: CGFloat) -> some View {
-        ScrollViewReader { proxy in
-            chipScroll(width: width) {
-                // 导入 LUT 放行首：35 个 chip 时放末尾根本够不到
-                chip("导入 LUT", selected: false) {
-                    showLUTImporter = true
-                }
-                ForEach(PhotoFilter.allCases) { filter in
-                    chip(filter.label,
-                         selected: camera.customLUT == nil && camera.filter == filter) {
-                        camera.setFilter(filter, lut: nil)
-                    }
-                    .id(filter.id)
-                }
-                ForEach(camera.availableLUTs) { lut in
-                    chip(lut.name, selected: camera.customLUT?.id == lut.id) {
-                        camera.setFilter(.none, lut: lut)
-                    }
-                    .id("lut-\(lut.id)")
-                }
-            }
-            .onAppear {
-                if let lut = camera.customLUT {
-                    proxy.scrollTo("lut-\(lut.id)", anchor: .center)
-                } else {
-                    proxy.scrollTo(camera.filter.id, anchor: .center)
-                }
-            }
-        }
-    }
-
-    // MARK: - 间隔秒数（小 +/- 钮，不用巨型 Stepper）
-
-    private func timelapseRow(width: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            Text("间隔")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.white)
-            smallRoundButton(systemImage: "minus") {
-                camera.timelapseInterval = max(0.5, camera.timelapseInterval - 0.5)
-            }
-            Text(String(format: "%.1f 秒", camera.timelapseInterval))
-                .font(.system(size: 13))
-                .foregroundColor(.white)
-                .frame(width: 52)
-            smallRoundButton(systemImage: "plus") {
-                camera.timelapseInterval = min(10, camera.timelapseInterval + 0.5)
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(width: width, height: 30)
-    }
-
-    private func smallRoundButton(systemImage: String,
-                                  action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .bold))
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.white.opacity(0.16)))
-                .foregroundColor(.white)
-        }
-    }
-
-    // MARK: - 镜头小胶囊（高 28，居中；只有硬件真的有多颗后置镜头时才出现）
-
-    @ViewBuilder
-    private var lensRow: some View {
-        if !camera.isFront, let cap = camera.capability, cap.backLenses.count > 1 {
-            HStack(spacing: 2) {
-                ForEach(cap.backLenses) { lens in
-                    Button {
-                        camera.selectLens(lens)
-                    } label: {
-                        Text(lens.label)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                            .frame(minWidth: 40)
-                            .frame(height: 24)
-                            .background(
-                                Capsule().fill(
-                                    camera.currentLensID == lens.id
-                                        ? Color.yellow : Color.clear))
-                            .foregroundColor(
-                                camera.currentLensID == lens.id ? .black : .white)
-                    }
-                }
-            }
-            .padding(2)
-            .background(Color.black.opacity(0.4))
-            .clipShape(Capsule())
-            .frame(height: 28)
-        }
-    }
-
-    // MARK: - 模式小字横滚（iOS 相机式，选中黄色；录像与创意模式同行）
-
-    private func modeRow(width: CGFloat) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 16) {
-                modeItem("录像", selected: camera.mode == .video) {
-                    camera.setMode(.video)
-                }
-                modeItem("照片", selected: camera.mode == .photo
-                         && camera.creativeMode == .normal) {
-                    camera.setMode(.photo)
-                    camera.setCreativeMode(.normal)
-                }
-                ForEach(CreativeMode.allCases.filter { $0 != .normal }) { mode in
-                    modeItem(mode.label, selected: camera.mode == .photo
-                             && camera.creativeMode == mode) {
-                        camera.setMode(.photo)
-                        camera.setCreativeMode(mode)
-                    }
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(minWidth: width, alignment: .center)
-            .frame(height: 28)
-        }
-        .frame(width: width, height: 28)
-    }
-
-    private func modeItem(_ title: String, selected: Bool,
-                          action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundColor(selected ? .yellow : .white)
-                .shadow(color: .black.opacity(0.6), radius: 2, x: 0, y: 1)
-                .frame(height: 28)
-        }
-    }
-
-    // MARK: - 曝光补偿细条（仅 Auto，高 24；Pro 用手动参数 + 测光表）
-
-    private func evRow(width: CGFloat) -> some View {
-        HStack(spacing: 8) {
-            Text("EV")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 24, alignment: .leading)
-            ThinSlider(
-                value: Binding(
-                    get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float($0)) }
-                ),
-                range: Double(camera.biasRange.lowerBound)
-                    ... Double(camera.biasRange.upperBound),
-                step: 0.1
-            )
-            Text(String(format: "%+.1f", camera.exposureBias))
-                .font(.system(size: 12))
-                .foregroundColor(.white)
-                .frame(width: 36, alignment: .trailing)
-        }
-        .padding(.horizontal, 12)
-        .frame(width: width, height: 32)
-        .background(Color.black.opacity(0.4))
-        .clipShape(Capsule())
-    }
-
-    // MARK: - Pro 面板：5 行细滑杆（行高 36）+ 锁定 + 测光表，宽度钉死
-
-    private func proPanel(width: CGFloat, compact: Bool = false) -> some View {
-        VStack(spacing: 2) {
-            panelHeader(title: "Pro 手动") {
-                withAnimation(.easeInOut(duration: 0.22)) { showProPanel = false }
-            }
-            sliderRow(
-                title: "ISO",
-                valueText: "\(Int(camera.manualISO.rounded()))",
-                binding: isoBinding,
-                range: isoLogRange,
-                rowHeight: compact ? 30 : 36,
-                disabled: !isoRangeValid
-            )
-            sliderRow(
-                title: "快门",
-                valueText: shutterText(Double(camera.shutterSeconds)),
-                binding: shutterBinding,
-                range: shutterLogRange,
-                rowHeight: compact ? 30 : 36,
-                disabled: !shutterRangeValid
-            )
-            sliderRow(
-                title: "对焦",
-                valueText: camera.manualFocusSupported
-                    ? String(format: "%.2f", camera.focusPosition)
-                    : "固定对焦",
-                binding: focusBinding,
-                range: 0...1,
-                rowHeight: compact ? 30 : 36,
-                disabled: !camera.manualFocusSupported
-            )
-            sliderRow(
-                title: "色温",
-                valueText: "\(Int(camera.wbTemperature.rounded()))K",
-                binding: wbTemperatureBinding,
-                range: 2000...10000,
-                step: 50,
-                rowHeight: compact ? 30 : 36
-            )
-            sliderRow(
-                title: "Tint",
-                valueText: String(format: "%+.0f", camera.wbTint),
-                binding: wbTintBinding,
-                range: -50...50,
-                step: 1,
-                rowHeight: compact ? 30 : 36
-            )
-            HStack(spacing: 8) {
-                chip("AE 锁", selected: camera.aeLocked) { camera.toggleAELock() }
-                chip("AF 锁", selected: camera.afLocked) { camera.toggleAFLock() }
-                chip("AWB 锁", selected: camera.awbLocked) { camera.toggleAWBLock() }
-                Spacer(minLength: 0)
-            }
-            .frame(height: 32)
-            HStack(spacing: 12) {
-                Text("测光 \(String(format: "%+.1f", camera.meterOffset)) EV")
-                Text("当前 ISO \(Int(camera.currentISO.rounded()))")
-                Text("快门 \(shutterText(Double(camera.currentShutter)))")
-                Spacer(minLength: 0)
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(.yellow)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(height: 18)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(width: width)
-        .background(Color.black.opacity(0.55))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .simultaneousGesture(panelSwipeDown { showProPanel = false })
-    }
-
-    private func sliderRow(title: String, valueText: String,
-                           binding: Binding<Double>,
-                           range: ClosedRange<Double>,
-                           step: Double? = nil,
-                           rowHeight: CGFloat = 36,
-                           disabled: Bool = false) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .frame(width: 40, alignment: .leading)
-            ThinSlider(value: binding, range: range, step: step)
-                .disabled(disabled)
-                .opacity(disabled ? 0.35 : 1)
-            Text(valueText)
-                .font(.system(size: 12))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .frame(width: 58, alignment: .trailing)
-        }
-        .frame(height: rowHeight)
-    }
-
-    // 对数映射：滑杆位置 = ln(值)，拖动时 exp 还原；range 非法时回退到安全区间并禁用滑杆
-    private var isoRangeValid: Bool {
-        camera.isoRange.lowerBound > 0
-            && camera.isoRange.upperBound > camera.isoRange.lowerBound
-    }
-
-    private var isoLogRange: ClosedRange<Double> {
-        guard isoRangeValid else { return log(25.0)...log(3200.0) }
-        return log(Double(camera.isoRange.lowerBound))
-            ... log(Double(camera.isoRange.upperBound))
-    }
-
-    private var isoBinding: Binding<Double> {
-        Binding(
-            get: { clamp(log(max(Double(camera.manualISO), 1)), to: isoLogRange) },
-            set: { camera.setManualISO(Float(exp($0))) }
-        )
-    }
-
-    private var shutterRangeValid: Bool {
-        camera.shutterRange.lowerBound > 0
-            && camera.shutterRange.upperBound > camera.shutterRange.lowerBound
-    }
-
-    private var shutterLogRange: ClosedRange<Double> {
-        guard shutterRangeValid else { return log(1.0 / 8000.0)...log(1.0) }
-        return log(Double(camera.shutterRange.lowerBound))
-            ... log(Double(camera.shutterRange.upperBound))
-    }
-
-    private var shutterBinding: Binding<Double> {
-        Binding(
-            get: {
-                clamp(log(max(Double(camera.shutterSeconds), 0.00001)),
-                      to: shutterLogRange)
-            },
-            set: { camera.setShutter(exp($0)) }
-        )
-    }
-
-    private var focusBinding: Binding<Double> {
-        Binding(
-            get: { Double(camera.focusPosition) },
-            set: { camera.setFocusPosition(Float($0)) }
-        )
-    }
-
-    private var wbTemperatureBinding: Binding<Double> {
-        Binding(
-            get: { Double(camera.wbTemperature) },
-            set: { camera.setWhiteBalance(temperature: Float($0), tint: camera.wbTint) }
-        )
-    }
-
-    private var wbTintBinding: Binding<Double> {
-        Binding(
-            get: { Double(camera.wbTint) },
-            set: { camera.setWhiteBalance(temperature: camera.wbTemperature,
-                                          tint: Float($0)) }
-        )
-    }
-
-    private func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
-        min(max(value, range.lowerBound), range.upperBound)
-    }
-
-    private func shutterText(_ seconds: Double) -> String {
-        guard seconds > 0 else { return "—" }
-        if seconds >= 1 {
-            return seconds == seconds.rounded()
-                ? "\(Int(seconds))s"
-                : String(format: "%.1fs", seconds)
-        }
-        return "1/\(Int((1 / seconds).rounded()))"
-    }
-
-    // MARK: - 快门行：缩略图 44 / 快门 68 / 翻转 44（iOS 相机尺寸）
-
-    private func shutterRow(width: CGFloat) -> some View {
-        HStack {
-            thumbnail
-            Spacer(minLength: 0)
-            shutterButton
-            Spacer(minLength: 0)
-            flipButton
-        }
-        .padding(.horizontal, 12)
-        .frame(width: width, height: 72)
-    }
-
-    private var thumbnail: some View {
-        Button {
-            showGallery = true
-        } label: {
-            Group {
-                if let image = camera.lastThumbnail {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    ZStack {
-                        Color.white.opacity(0.15)
-                        Image(systemName: "photo.on.rectangle")
-                            .font(.system(size: 16))
-                            .foregroundColor(.white.opacity(0.7))
-                    }
-                }
-            }
-            .frame(width: 44, height: 44)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.white.opacity(0.7), lineWidth: 1))
-        }
-        .disabled(camera.recentItems.isEmpty)
-    }
-
-    private var flipButton: some View {
-        Button {
-            camera.switchCamera()
-        } label: {
-            Image(systemName: "arrow.triangle.2.circlepath.camera")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundColor(.white)
-                .frame(width: 44, height: 44)
-                .background(Circle().fill(Color.black.opacity(0.35)))
-        }
-    }
-
-    private var isTimelapseMode: Bool {
-        camera.mode == .photo && camera.creativeMode == .timelapse
-    }
-
-    private var shutterButton: some View {
-        Button {
-            if camera.mode == .photo {
-                camera.capturePhoto()
-            } else {
-                camera.toggleRecording()
-            }
-        } label: {
-            ZStack {
-                Circle()
-                    .stroke(Color.white, lineWidth: 3)
-                    .frame(width: 68, height: 68)
-                if camera.mode == .video {
-                    RoundedRectangle(cornerRadius: camera.isRecording ? 5 : 26)
-                        .fill(Color.red)
-                        .frame(width: camera.isRecording ? 26 : 54,
-                               height: camera.isRecording ? 26 : 54)
-                } else if isTimelapseMode && camera.isTimelapse {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.red)
-                        .frame(width: 26, height: 26)
-                } else {
-                    Circle()
-                        .fill(isTimelapseMode ? Color.yellow : Color.white)
-                        .frame(width: 56, height: 56)
-                }
-            }
-            .frame(width: 68, height: 68)
-        }
-        .disabled(camera.isStacking)
-        .opacity(camera.isStacking ? 0.4 : 1)
-    }
-
-    // MARK: - 手势与弹层
-
-    private var pinchGesture: some Gesture {
-        MagnificationGesture()
-            .onChanged { value in
-                camera.setZoom(pinchBase * value)
-            }
-            .onEnded { _ in
-                pinchBase = camera.zoomFactor
-            }
-    }
-
-    private var noticeBinding: Binding<Bool> {
-        Binding(
-            get: { camera.notice != nil },
-            set: { if !$0 { camera.notice = nil } }
-        )
+    private func updateHUD() {
+        scoreLabel?.text = "SCORE \(score)  BEST \(max(bestScore, score))"
+        livesLabel?.text = String(repeating: "☺ ", count: max(0, lives))
+        stageLabel?.text = "STAGE \(stageIndex + 1)"
     }
 }
 
-/// 细滑杆：轨道 4pt、滑块头 16pt，替代系统 Slider 的巨型滑块头。
-/// 拖动按 x 比例换算值，step 非空时吸附到步进。
-struct ThinSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    var step: Double? = nil
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let fraction = fractionOfValue
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.3))
-                    .frame(width: width, height: 4)
-                Capsule()
-                    .fill(Color.yellow)
-                    .frame(width: max(4, width * fraction), height: 4)
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 16, height: 16)
-                    .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
-                    .offset(x: min(max(0, width * fraction - 8), width - 16))
-            }
-            .frame(width: width, height: 32)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        let f = min(max(drag.location.x / width, 0), 1)
-                        var newValue = range.lowerBound
-                            + f * (range.upperBound - range.lowerBound)
-                        if let step, step > 0 {
-                            newValue = (newValue / step).rounded() * step
-                        }
-                        value = min(max(newValue, range.lowerBound),
-                                    range.upperBound)
-                    }
-            )
-        }
-        .frame(height: 32)
+// MARK: - 主循环与波次
+extension GameScene {
+    override func update(_ currentTime: TimeInterval) {
+        if lastTime == 0 { lastTime = currentTime; return }
+        let dt = min(currentTime - lastTime, 1.0 / 20.0)
+        lastTime = currentTime
+        guard !gameOver, !pausedGame else { return }
+        updateShips(dt)
+        updateWave(dt)
+        updateJumpers(dt)
+        updateEnemies(dt)
+        updateWarnings(dt)
     }
 
-    private var fractionOfValue: CGFloat {
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return 0 }
-        let f = (value - range.lowerBound) / span
-        return CGFloat(min(max(f, 0), 1))
+    private func updateShips(_ dt: TimeInterval) {
+        guard stage.movingShip else { return }
+        for i in shipCenters.indices {
+            shipCenters[i] -= 24 * CGFloat(dt)
+            if shipCenters[i] < -260 { shipCenters[i] += 960 }
+            shipNodes[i].node.position.x = shipCenters[i]
+            let w: CGFloat = stage.bigShip ? 253 : 171
+            shipNodes[i].smoke.position.x = shipCenters[i] + (stage.bigShip ? 110 : 67) - w / 2
+        }
+    }
+
+    private func updateWave(_ dt: TimeInterval) {
+        if !waveActive {
+            if jumpers.isEmpty {
+                waveDelay -= dt
+                if waveDelay <= 0 { startWave() }
+            }
+            return
+        }
+        // 飞机右→左 6.5 秒横穿
+        planeX -= (480 + 320) / 6.5 * CGFloat(dt)
+        planeNode?.position.x = planeX
+        while let point = jumpPoints.first, planeX <= point {
+            jumpPoints.removeFirst()
+            let closed = closedFlags.isEmpty ? false : closedFlags.removeFirst()
+            spawnJumper(x: planeX + 16, closed: closed)
+        }
+        if planeX < -200 {
+            planeNode?.removeFromParent()
+            planeNode = nil
+            waveActive = false
+            waveDelay = easy ? 1.5 : 0.2
+            checkStageAdvance()
+        }
+    }
+
+    private func startWave() {
+        waveActive = true
+        planeX = 480 + 160
+        let tex = Tex("plane", frames: 2)
+        let plane = tex.node()
+        plane.anchorPoint = CGPoint(x: 0.5, y: 0)
+        plane.position = CGPoint(x: planeX, y: ppY(230))
+        plane.zPosition = 0
+        addChild(plane)
+        tex.animate(plane, fps: 12)
+        planeNode = plane
+
+        let count = stage.jumperCount
+        let spacing = (480 - 114) / CGFloat(count + 1)
+        jumpPoints = (0..<count).map { i in
+            423 - spacing * CGFloat(i + 1) + CGFloat.random(in: -spacing / 2...spacing / 2)
+        }.sorted(by: >)
+        // 闭伞人数 min~max 保证，其余 50%
+        var flags = [Bool](repeating: false, count: count)
+        let closedCount = Int.random(in: stage.closedMin...stage.closedMax)
+        var indices = Array(0..<count).shuffled()
+        for _ in 0..<closedCount where !indices.isEmpty {
+            flags[indices.removeFirst()] = true
+        }
+        for i in indices where Bool.random() && flags.filter({ $0 }).count < stage.closedMax {
+            flags[i] = true
+        }
+        closedFlags = flags
+    }
+
+    private func checkStageAdvance() {
+        guard stage.scoreNext > 0, score >= stage.scoreNext,
+              stageIndex < stages.count - 1 else { return }
+        stageIndex += 1
+        AudioManager.shared.playSfx("sfx-stage-end")
+        buildShips()
+        resetEnemyTimers()
+        updateHUD()
+        let banner = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        banner.text = "STAGE \(stageIndex + 1)"
+        banner.fontSize = 54
+        banner.fontColor = .black
+        banner.position = CGPoint(x: 240, y: ppY(380))
+        banner.zPosition = 300
+        addChild(banner)
+        banner.run(.sequence([.wait(forDuration: 1.4), .fadeOut(withDuration: 0.4),
+                              .removeFromParent()]))
+    }
+
+    private func spawnJumper(x: CGFloat, closed: Bool) {
+        let jumper = Jumper(x: x, y: 252)
+        jumper.node.size = texLaunch.frameSize
+        jumper.node.texture = texLaunch.frames[0]
+        jumper.node.position = CGPoint(x: x, y: ppY(252))
+        jumper.node.zPosition = 15
+        addChild(jumper.node)
+        jumpers.append(jumper)
+        AudioManager.shared.playSfx("sfx-skydiver-jump")
+        jumper.node.run(.animate(with: texLaunch.frames, timePerFrame: 1.0 / 12,
+                                 resize: false, restore: false)) { [weak self, weak jumper] in
+            guard let self, let jumper, jumper.state == .launching else { return }
+            if closed {
+                jumper.state = .closed
+                self.setJumperTexture(jumper, self.texClosed, fps: 24)
+            } else {
+                self.beginOpening(jumper, manual: false)
+            }
+        }
+    }
+
+    private func setJumperTexture(_ jumper: Jumper, _ tex: Tex, fps: Double) {
+        jumper.node.removeAllActions()
+        jumper.node.size = tex.frameSize
+        jumper.node.texture = tex.frames[0]
+        tex.animate(jumper.node, fps: fps)
+    }
+
+    private func beginOpening(_ jumper: Jumper, manual: Bool) {
+        guard jumper.state == .closed || jumper.state == .launching else { return }
+        if manual && jumper.y >= 620 { jumper.risk = true }
+        jumper.state = .opening
+        AudioManager.shared.playSfx("sfx-skydiver-open")
+        jumper.node.removeAllActions()
+        jumper.node.size = texOpening.frameSize
+        jumper.node.run(.animate(with: texOpening.frames, timePerFrame: 1.0 / 24,
+                                 resize: false, restore: false)) { [weak self, weak jumper] in
+            guard let self, let jumper, jumper.state == .opening else { return }
+            jumper.state = .open
+            self.setJumperTexture(jumper, self.texOpen, fps: 24)
+        }
+    }
+}
+
+// MARK: - 小人下落、落船、死亡、计分
+extension GameScene {
+    private func updateJumpers(_ dt: TimeInterval) {
+        for jumper in jumpers {
+            switch jumper.state {
+            case .launching, .landing, .dying, .done:
+                continue
+            case .closed, .opening:
+                jumper.y += 143 * CGFloat(dt)
+            case .open:
+                var vy: CGFloat = 40.5
+                if jumper.windTime > 0 {
+                    jumper.windTime -= dt
+                    if jumper.windBoostTime > 0 {
+                        jumper.windBoostTime -= dt
+                        if jumper.windBoostTime <= 0 { jumper.windCoeff = 1.0 }
+                    }
+                    jumper.x += jumper.windDir.x * 39 * jumper.windCoeff * CGFloat(dt)
+                    vy += jumper.windDir.y * 25.5 * jumper.windCoeff
+                    if jumper.windTime <= 0 { jumper.windCoeff = 0; jumper.windDir = .zero }
+                }
+                jumper.y += vy * CGFloat(dt)
+            }
+            if jumper.x < -30 { jumper.x += 540 }
+            if jumper.x > 510 { jumper.x -= 540 }
+            jumper.node.position = CGPoint(x: jumper.x, y: ppY(jumper.y))
+
+            // 恐慌线 y>=660
+            let overShip = shipCenters.contains { shipLandingZone(center: $0).contains(jumper.x) }
+            if jumper.y >= 660, !jumper.frantic,
+               jumper.state == .closed || (jumper.state == .open && !overShip) {
+                jumper.frantic = true
+                setJumperTexture(jumper, jumper.state == .closed ? texClosedFrantic : texOpenFrantic, fps: 24)
+            }
+            checkJumperLanding(jumper, overShip: overShip)
+            checkEnemyHits(jumper)
+        }
+        jumpers.removeAll { $0.state == .done }
+    }
+
+    private func checkJumperLanding(_ jumper: Jumper, overShip: Bool) {
+        guard jumper.state == .closed || jumper.state == .opening || jumper.state == .open else { return }
+        if jumper.state == .open, overShip, jumper.y >= 700, jumper.y <= 716 {
+            jumper.state = .landing
+            AudioManager.shared.playSfx("sfx-skydiver-land")
+            jumper.node.removeAllActions()
+            jumper.node.size = texLanding.frameSize
+            jumper.node.run(.animate(with: texLanding.frames, timePerFrame: 1.0 / 24,
+                                     resize: false, restore: false)) { [weak self, weak jumper] in
+                guard let self, let jumper else { return }
+                self.addScore(1)
+                if jumper.risk {
+                    self.addScore(1)
+                    self.showBonus("bonus-risk", x: jumper.x, y: jumper.y - 60)
+                }
+                jumper.node.removeFromParent()
+                jumper.state = .done
+            }
+            return
+        }
+        if overShip, jumper.y > 715 {
+            // 砸船弹跳入水
+            jumper.state = .dying
+            AudioManager.shared.playSfx("sfx-skydiver-bounce")
+            jumper.node.run(.sequence([
+                .moveBy(x: 40, y: 30, duration: 0.35),
+                .moveBy(x: 30, y: -60, duration: 0.35)
+            ])) { [weak self, weak jumper] in
+                guard let self, let jumper else { return }
+                self.splash(x: jumper.x + 70, blood: false)
+                jumper.node.removeFromParent()
+                jumper.state = .done
+                self.loseLife()
+            }
+            return
+        }
+        if !overShip {
+            let sharkLine: CGFloat = jumper.state == .open ? 745 : 720
+            if jumper.y >= sharkLine, !jumper.sharkSummoned {
+                jumper.sharkSummoned = true
+                summonShark(x: jumper.x)
+            }
+            if jumper.y >= 760 {
+                jumper.state = .dying
+                jumper.node.removeFromParent()
+                jumper.state = .done
+                loseLife()
+            }
+        }
+    }
+
+    private func summonShark(x: CGFloat) {
+        AudioManager.shared.playSfx("sfx-shark")
+        let shark = texShark.node()
+        shark.position = CGPoint(x: x - 7, y: ppY(762))
+        shark.zPosition = 10
+        addChild(shark)
+        shark.run(.sequence([
+            .animate(with: texShark.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+            .removeFromParent()
+        ]))
+    }
+
+    private func splash(x: CGFloat, blood: Bool) {
+        AudioManager.shared.playSfx("sfx-splash")
+        let tex = blood ? texBlood : texSplash
+        let node = tex.node()
+        node.position = CGPoint(x: x, y: ppY(750))
+        node.zPosition = 25
+        addChild(node)
+        node.run(.sequence([
+            .animate(with: tex.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+            .removeFromParent()
+        ]))
+    }
+
+    func addScore(_ points: Int) {
+        score += points
+        if score > bestScore {
+            bestScore = score
+            UserDefaults.standard.set(bestScore, forKey: easy ? "bestScoreEasy" : "bestScoreNormal")
+        }
+        // 永久加命门槛 30/150/300/500/1000 -> 上限 6..10
+        let thresholds = [30, 150, 300, 500, 1000]
+        let targetMax = 5 + thresholds.filter { score >= $0 }.count
+        if targetMax > maxLives {
+            lives += targetMax - maxLives
+            maxLives = targetMax
+            UserDefaults.standard.set(maxLives, forKey: easy ? "maxLivesEasy" : "maxLivesNormal")
+            AudioManager.shared.playSfx("sfx-extralife")
+            showBonus("bonus-extra-life", x: 240, y: 400)
+        }
+        updateHUD()
+    }
+
+    private func loseLife() {
+        lives -= 1
+        updateHUD()
+        if lives <= 0 { endGame() }
+    }
+
+    func showBonus(_ name: String, x: CGFloat, y: CGFloat) {
+        let node = Tex(name).node()
+        node.position = CGPoint(x: x, y: ppY(y))
+        node.zPosition = 35
+        addChild(node)
+        node.run(.sequence([
+            .group([.moveBy(x: 0, y: 33, duration: 1), .fadeOut(withDuration: 1)]),
+            .removeFromParent()
+        ]))
+    }
+
+    private func endGame() {
+        gameOver = true
+        AudioManager.shared.stopMusic()
+        AudioManager.shared.playMusic("music-gameover")
+        showEndOverlay()
+    }
+}
+
+// MARK: - 敌人与特殊单位
+extension GameScene {
+    private func resetEnemyTimers() {
+        let base: () -> TimeInterval = { self.stage.shortDelay
+            ? TimeInterval.random(in: 0...8) : TimeInterval.random(in: 8...16) }
+        enemyTimers = [.helicopter: base(), .cloud: base(), .ufo: base(),
+                       .stork: TimeInterval.random(in: 30...45),
+                       .fish: TimeInterval.random(in: 10...17),
+                       .doodler: TimeInterval.random(in: 3...8)]
+    }
+
+    private func updateWarnings(_ dt: TimeInterval) {
+        for i in warnings.indices { warnings[i].time -= dt }
+        let ready = warnings.filter { $0.time <= 0 }
+        warnings.removeAll { $0.time <= 0 }
+        for warning in ready {
+            warning.node.removeFromParent()
+            spawnEnemy(warning.kind, fromLeft: warning.fromLeft)
+        }
+    }
+
+    private func warn(_ kind: EnemyKind) {
+        let fromLeft = Bool.random()
+        let tex = Tex("warning-mark", frames: 4)
+        let node = tex.node()
+        node.position = CGPoint(x: fromLeft ? 30 : 450, y: ppY(300))
+        node.zPosition = 30
+        addChild(node)
+        tex.animate(node, fps: 24)
+        AudioManager.shared.playSfx("sfx-warning")
+        warnings.append((kind, node, 4, fromLeft))
+    }
+
+    private func updateEnemies(_ dt: TimeInterval) {
+        // 调度
+        let activeKinds = Set(enemies.map { $0.kind })
+        for kind in [EnemyKind.helicopter, .cloud, .ufo] {
+            let allowed = kind == .helicopter ? stage.helicopter
+                        : kind == .cloud ? stage.cloud : stage.ufo
+            guard allowed, !activeKinds.contains(kind),
+                  !warnings.contains(where: { $0.kind == kind }) else { continue }
+            enemyTimers[kind, default: 8] -= dt
+            if enemyTimers[kind, default: 8] <= 0 {
+                if kind == .ufo, ufoTarget() == nil {
+                    enemyTimers[kind] = 0.1
+                } else {
+                    warn(kind)
+                    enemyTimers[kind] = stage.shortDelay
+                        ? TimeInterval.random(in: 0...8) : TimeInterval.random(in: 8...16)
+                }
+            }
+        }
+        if lives < maxLives, !activeKinds.contains(.stork) {
+            enemyTimers[.stork, default: 30] -= dt
+            if enemyTimers[.stork, default: 30] <= 0 {
+                spawnEnemy(.stork, fromLeft: Bool.random())
+                let base = TimeInterval.random(in: 30...45)
+                enemyTimers[.stork] = stageIndex >= 7 ? base / 2 : base
+            }
+        }
+        if !activeKinds.contains(.fish) {
+            enemyTimers[.fish, default: 10] -= dt
+            if enemyTimers[.fish, default: 10] <= 0 {
+                spawnEnemy(.fish, fromLeft: true)
+                enemyTimers[.fish] = TimeInterval.random(in: 10...17)
+            }
+        }
+        if stage.doodler, !activeKinds.contains(.doodler) {
+            enemyTimers[.doodler, default: 5] -= dt
+            if enemyTimers[.doodler, default: 5] <= 0 {
+                spawnEnemy(.doodler, fromLeft: true)
+                enemyTimers[.doodler] = 9999
+            }
+        }
+        for enemy in enemies { moveEnemy(enemy, dt) }
+        enemies.removeAll { $0.phase == 99 }
+    }
+
+    private func ufoTarget() -> Jumper? {
+        jumpers.filter { $0.state == .open && $0.y <= 500 }
+            .min(by: { $0.y < $1.y })
+    }
+
+    private func spawnEnemy(_ kind: EnemyKind, fromLeft: Bool) {
+        let enemy = Enemy(kind: kind)
+        enemy.hp = easy ? 3 : 5
+        switch kind {
+        case .helicopter:
+            let tex = Tex("helicopter", frames: 4)
+            enemy.node.texture = tex.frames[0]
+            enemy.node.size = tex.frameSize
+            tex.animate(enemy.node, fps: 24)
+            enemy.y = CGFloat.random(in: 350..<530)
+            enemy.x = fromLeft ? -120 : 600
+            enemy.vx = (fromLeft ? 1 : -1) * 720 / 7.7
+            enemy.node.xScale = fromLeft ? 1 : -1
+        case .cloud:
+            let tex = Tex("cloud-white", frames: 2)
+            enemy.node.texture = tex.frames[0]
+            enemy.node.size = tex.frameSize
+            tex.animate(enemy.node, fps: 24)
+            enemy.y = CGFloat.random(in: 295..<425)
+            enemy.x = fromLeft ? -120 : 600
+            enemy.vx = (fromLeft ? 1 : -1) * 720 / 20
+            let rainTex = Tex("cloud-rain", frames: 2)
+            let rain = rainTex.node()
+            rain.anchorPoint = CGPoint(x: 0.5, y: 1)
+            rain.zPosition = 11
+            addChild(rain)
+            rainTex.animate(rain, fps: 12)
+            enemy.extraNode = rain
+        case .ufo:
+            guard let target = ufoTarget() else { return }
+            enemy.target = target
+            let tex = Tex("ufo", frames: 8)
+            enemy.node.texture = tex.frames[0]
+            enemy.node.size = tex.frameSize
+            tex.animate(enemy.node, fps: 12)
+            enemy.x = fromLeft ? -80 : 560
+            enemy.y = max(180, target.y - 140)
+        case .stork:
+            let tex = Tex("stork", frames: 8)
+            enemy.node.texture = tex.frames[0]
+            enemy.node.size = tex.frameSize
+            tex.animate(enemy.node, fps: 24)
+            enemy.y = CGFloat.random(in: 350..<470)
+            enemy.x = fromLeft ? -80 : 560
+            enemy.vx = (fromLeft ? 1 : -1) * 640 / (easy ? 12 : 6)
+            enemy.node.xScale = fromLeft ? 1 : -1
+            AudioManager.shared.playSfx("sfx-stork-emerge")
+        case .fish:
+            let tex = Tex("fish", frames: 4)
+            enemy.node.texture = tex.frames[0]
+            enemy.node.size = tex.frameSize
+            tex.animate(enemy.node, fps: 12)
+            enemy.x = CGFloat.random(in: 75..<405)
+            enemy.y = 750
+            AudioManager.shared.playSfx("sfx-fish-emerge")
+            splash(x: enemy.x, blood: false)
+        case .doodler:
+            enemy.node.texture = Tex("doodler").frames[0]
+            enemy.node.size = Tex("doodler").frameSize
+            enemy.x = CGFloat.random(in: 50..<430)
+            enemy.y = 140
+            AudioManager.shared.playSfx("sfx-doodler")
+        }
+        enemy.node.position = CGPoint(x: enemy.x, y: ppY(enemy.y))
+        enemy.node.zPosition = kind == .doodler ? 11 : 12
+        addChild(enemy.node)
+        enemies.append(enemy)
+    }
+
+    private func moveEnemy(_ enemy: Enemy, _ dt: TimeInterval) {
+        enemy.timer += dt
+        switch enemy.kind {
+        case .helicopter, .cloud, .stork:
+            enemy.x += enemy.vx * CGFloat(dt)
+            if enemy.x < -180 || enemy.x > 660 { removeEnemy(enemy) }
+        case .fish:
+            // 上升 1.5s -> 停 1.5s -> 落回 1.5s（近似原 EaseExponentialOut）
+            let t = enemy.timer
+            let peak: CGFloat = 380
+            if t < 1.5 {
+                let p = 1 - pow(1 - CGFloat(t / 1.5), 3)
+                enemy.y = 750 - (750 - peak) * p
+            } else if t < 3.0 {
+                enemy.y = peak
+                if enemy.phase == 0 {
+                    enemy.phase = 1
+                    let tex = Tex("fish-puffed", frames: 2)
+                    enemy.node.removeAllActions()
+                    enemy.node.size = tex.frameSize
+                    enemy.node.texture = tex.frames[0]
+                    tex.animate(enemy.node, fps: 12)
+                }
+            } else if t < 4.5 {
+                let p = CGFloat((t - 3.0) / 1.5)
+                enemy.y = peak + (750 - peak) * p * p
+            } else {
+                splash(x: enemy.x, blood: false)
+                AudioManager.shared.playSfx("sfx-fish-splash")
+                removeEnemy(enemy)
+            }
+        case .doodler:
+            enemy.y += (750 - 140) / 3.5 * CGFloat(dt)
+            if enemy.y >= 750 { removeEnemy(enemy) }
+        case .ufo:
+            moveUfo(enemy, dt)
+        }
+        enemy.node.position = CGPoint(x: enemy.x, y: ppY(enemy.y))
+        if let rain = enemy.extraNode {
+            rain.position = CGPoint(x: enemy.x, y: ppY(enemy.y + 26))
+        }
+    }
+
+    private func moveUfo(_ enemy: Enemy, _ dt: TimeInterval) {
+        guard let target = enemy.target, target.state == .open else {
+            if enemy.phase < 3 {
+                enemy.phase = 3
+                enemy.timer = 0
+                enemy.extraNode?.removeFromParent()
+                enemy.extraNode = nil
+            }
+            enemy.y -= 200 * CGFloat(dt)
+            if enemy.timer > 1.5 { removeEnemy(enemy) }
+            return
+        }
+        switch enemy.phase {
+        case 0: // 飞到目标上方
+            let tx = target.x
+            let ty = max(170, target.y - 130)
+            enemy.x += (tx - enemy.x) * min(1, CGFloat(dt) * 2.2)
+            enemy.y += (ty - enemy.y) * min(1, CGFloat(dt) * 2.2)
+            if abs(enemy.x - tx) < 14, abs(enemy.y - ty) < 14 {
+                enemy.phase = 1
+                enemy.timer = 0
+                let beamTex = Tex("ufo-beam", frames: 12)
+                let beam = beamTex.node()
+                beam.anchorPoint = CGPoint(x: 0.5, y: 1)
+                beam.position = CGPoint(x: enemy.x, y: ppY(enemy.y + 30))
+                beam.zPosition = 11
+                addChild(beam)
+                beamTex.animate(beam, fps: 24)
+                enemy.extraNode = beam
+                AudioManager.shared.playSfx("sfx-ufo-beam")
+            }
+        case 1: // 光束定住 0.5s 后吸入
+            enemy.x = target.x
+            enemy.extraNode?.position = CGPoint(x: enemy.x, y: ppY(enemy.y + 30))
+            if enemy.timer > 0.5 {
+                enemy.phase = 2
+                enemy.timer = 0
+                target.state = .dying
+                let suckTex = Tex("skydiver-suck", frames: 9)
+                target.node.removeAllActions()
+                target.node.size = suckTex.frameSize
+                target.node.run(.sequence([
+                    .group([
+                        .animate(with: suckTex.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+                        .move(to: CGPoint(x: enemy.x, y: ppY(enemy.y + 20)), duration: 0.375)
+                    ]),
+                    .removeFromParent()
+                ])) { [weak self, weak target] in
+                    target?.state = .done
+                    self?.loseLife()
+                }
+            }
+        case 2:
+            if enemy.timer > 0.6 {
+                enemy.phase = 3
+                enemy.timer = 0
+                enemy.extraNode?.removeFromParent()
+                enemy.extraNode = nil
+            }
+        default:
+            enemy.y -= 220 * CGFloat(dt)
+            if enemy.timer > 1.5 { removeEnemy(enemy) }
+        }
+    }
+
+    private func removeEnemy(_ enemy: Enemy) {
+        enemy.node.removeFromParent()
+        enemy.extraNode?.removeFromParent()
+        enemy.phase = 99
+    }
+
+    private func checkEnemyHits(_ jumper: Jumper) {
+        guard jumper.state == .open else { return }
+        for enemy in enemies {
+            switch enemy.kind {
+            case .helicopter:
+                if abs(jumper.x - enemy.x) < 70, abs(jumper.y - enemy.y) < 45 {
+                    killJumper(jumper, texture: Tex("skydiver-shredded", frames: 15),
+                               fps: 24, sfx: "sfx-skydiver-shred", blood: true)
+                    return
+                }
+            case .cloud:
+                if enemy.loaded, abs(jumper.x - enemy.x) < 55,
+                   jumper.y > enemy.y, jumper.y < enemy.y + 130 {
+                    enemy.loaded = false
+                    let blackTex = Tex("cloud-black", frames: 2)
+                    enemy.node.removeAllActions()
+                    enemy.node.texture = blackTex.frames[0]
+                    blackTex.animate(enemy.node, fps: 24)
+                    let boltTex = Tex("cloud-lightning", frames: 2)
+                    enemy.extraNode?.removeAllActions()
+                    enemy.extraNode?.texture = boltTex.frames[0]
+                    boltTex.animate(enemy.extraNode!, fps: 12)
+                    killJumper(jumper, texture: Tex("skydiver-electrocuted", frames: 15),
+                               fps: 12, sfx: "sfx-skydiver-electrocute", blood: false)
+                    return
+                }
+            case .stork:
+                if abs(jumper.x - enemy.x) < 55, abs(jumper.y - enemy.y) < 55 {
+                    addScore(1)
+                    lives = min(maxLives, lives + 1)
+                    updateHUD()
+                    showBonus("bonus-life", x: enemy.x, y: enemy.y - 50)
+                    AudioManager.shared.playSfx("sfx-stork-pickup")
+                    removeEnemy(enemy)
+                    return
+                }
+            case .fish:
+                if enemy.timer > 1.125, abs(jumper.x - enemy.x) < 50,
+                   abs(jumper.y - enemy.y) < 55 {
+                    addScore(1)
+                    showBonus("bonus-extra", x: enemy.x, y: enemy.y - 50)
+                    AudioManager.shared.playSfx("sfx-fish-pickup")
+                    let popTex = Tex("pop", frames: 15)
+                    enemy.node.removeAllActions()
+                    enemy.node.size = popTex.frameSize
+                    enemy.node.run(.sequence([
+                        .animate(with: popTex.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+                        .removeFromParent()
+                    ]))
+                    enemy.phase = 99
+                    enemy.extraNode?.removeFromParent()
+                    return
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func killJumper(_ jumper: Jumper, texture tex: Tex, fps: Double,
+                            sfx: String, blood: Bool) {
+        jumper.state = .dying
+        AudioManager.shared.playSfx(sfx)
+        if blood { splash(x: jumper.x, blood: true) }
+        jumper.node.removeAllActions()
+        jumper.node.size = tex.frameSize
+        jumper.node.run(.sequence([
+            .animate(with: tex.frames, timePerFrame: 1.0 / fps, resize: false, restore: false),
+            .removeFromParent()
+        ])) { [weak self, weak jumper] in
+            jumper?.state = .done
+            self?.loseLife()
+        }
+    }
+}
+
+// MARK: - 触摸：点小人开伞 / 点敌人 / 滑动造风
+extension GameScene {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        touchStart = touch.location(in: self)
+        touchStartTime = touch.timestamp
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, let start = touchStart else { return }
+        let end = touch.location(in: self)
+        touchStart = nil
+        // 覆盖层按钮
+        for node in nodes(at: end) {
+            switch node.name {
+            case "pause" where !gameOver:
+                if !pausedGame { showPauseOverlay() }
+                return
+            case "resume":
+                hideOverlay(); pausedGame = false; return
+            case "toMenu":
+                let scene = MenuScene(size: size)
+                scene.scaleMode = .aspectFit
+                view?.presentScene(scene, transition: .fade(withDuration: 0.3))
+                return
+            case "tryAgain":
+                let scene = GameScene(size: size, easy: easy)
+                scene.scaleMode = .aspectFit
+                view?.presentScene(scene, transition: .fade(withDuration: 0.3))
+                return
+            case "toggleMusic":
+                AudioManager.shared.musicOn.toggle()
+                if AudioManager.shared.musicOn { AudioManager.shared.playMusic("music-ingame") }
+                refreshPauseOverlay(); return
+            case "toggleSound":
+                AudioManager.shared.soundOn.toggle()
+                refreshPauseOverlay(); return
+            default:
+                continue
+            }
+        }
+        guard !gameOver, !pausedGame else { return }
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        if max(abs(dx), abs(dy)) >= 30 {
+            applyWind(dx: dx, dy: dy, at: end)
+            return
+        }
+        handleTap(at: end)
+    }
+
+    private func handleTap(at point: CGPoint) {
+        let tapY = 800 - point.y
+        // Doodler 连点刷分
+        for enemy in enemies where enemy.kind == .doodler {
+            if abs(point.x - enemy.x) < 50, abs(tapY - enemy.y) < 50 {
+                addScore(1)
+                showBonus("bonus-action", x: enemy.x, y: enemy.y - 50)
+                AudioManager.shared.playSfx("sfx-hit\(Int.random(in: 1...4))")
+                return
+            }
+        }
+        // 直升机 / UFO 点 5 下（Easy 3 下）击毁
+        for enemy in enemies where enemy.kind == .helicopter || enemy.kind == .ufo {
+            let radius: CGFloat = enemy.kind == .helicopter ? 85 : 65
+            if abs(point.x - enemy.x) < radius, abs(tapY - enemy.y) < 60 {
+                enemy.hp -= 1
+                if enemy.hp <= 0 {
+                    destroyEnemy(enemy)
+                } else {
+                    AudioManager.shared.playSfx("sfx-hit\(Int.random(in: 1...4))")
+                    let crack = Tex("crack").node()
+                    crack.position = enemy.node.position
+                    crack.zPosition = 13
+                    addChild(crack)
+                    crack.run(.sequence([.wait(forDuration: 0.25), .removeFromParent()]))
+                }
+                return
+            }
+        }
+        // 点闭伞小人开伞（恐慌后不可）
+        for jumper in jumpers where jumper.state == .closed && !jumper.frantic {
+            if abs(point.x - jumper.x) < 42, tapY > jumper.y - 70, tapY < jumper.y + 50 {
+                beginOpening(jumper, manual: true)
+                return
+            }
+        }
+    }
+
+    private func destroyEnemy(_ enemy: Enemy) {
+        addScore(1)
+        showBonus("bonus-action", x: enemy.x, y: enemy.y - 50)
+        if enemy.kind == .helicopter {
+            AudioManager.shared.playSfx("sfx-helicopter-explode")
+            let tex = Tex("helicopter-explode", frames: 19, perRow: 10)
+            enemy.node.removeAllActions()
+            enemy.node.size = tex.frameSize
+            enemy.node.run(.sequence([
+                .group([
+                    .animate(with: tex.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+                    .moveBy(x: 0, y: -150, duration: 1)
+                ]),
+                .removeFromParent()
+            ]))
+        } else {
+            AudioManager.shared.playSfx("sfx-ufo-blackhole")
+            if let target = enemy.target, target.state == .dying {
+                // 释放被抓小人
+                target.state = .open
+                setJumperTexture(target, texOpen, fps: 24)
+            }
+            let tex = Tex("ufo-blackhole", frames: 31, perRow: 8)
+            enemy.node.removeAllActions()
+            enemy.node.size = tex.frameSize
+            enemy.node.run(.sequence([
+                .animate(with: tex.frames, timePerFrame: 1.0 / 24, resize: false, restore: false),
+                .removeFromParent()
+            ]))
+        }
+        enemy.extraNode?.removeFromParent()
+        enemy.phase = 99
+    }
+
+    private func applyWind(dx: CGFloat, dy: CGFloat, at point: CGPoint) {
+        // 量化到 8 方向；SpriteKit y 向上，原逻辑 y 向下需翻转
+        let angle = atan2(-dy, dx)
+        let sector = (angle / (.pi / 4)).rounded()
+        let dir = CGPoint(x: cos(sector * .pi / 4), y: sin(sector * .pi / 4))
+        let windNode = texWind.node()
+        windNode.anchorPoint = CGPoint(x: 0, y: 0.5)
+        windNode.position = point
+        windNode.zRotation = sector * .pi / 4
+        windNode.zPosition = 18
+        addChild(windNode)
+        texWind.animate(windNode, fps: 24)
+        windNode.run(.sequence([.wait(forDuration: 0.7), .fadeOut(withDuration: 0.3),
+                                .removeFromParent()]))
+        for jumper in jumpers where jumper.state == .open {
+            if jumper.windDir == dir, jumper.windTime > 0 {
+                jumper.windCoeff = 1.7
+                jumper.windBoostTime = 1
+                jumper.windTime = 4
+            } else {
+                jumper.windDir = dir
+                jumper.windCoeff = 1.0
+                jumper.windBoostTime = 0
+                jumper.windTime = 3
+            }
+        }
+    }
+
+    // MARK: 覆盖层
+    private func hideOverlay() {
+        overlayNode?.removeFromParent()
+        overlayNode = nil
+    }
+
+    private func overlayBase() -> SKNode {
+        hideOverlay()
+        let node = SKNode()
+        node.zPosition = 400
+        let dim = SKSpriteNode(color: UIColor(white: 1, alpha: 0.88),
+                               size: CGSize(width: 480, height: 800))
+        dim.position = CGPoint(x: 240, y: 400)
+        node.addChild(dim)
+        addChild(node)
+        overlayNode = node
+        return node
+    }
+
+    private func overlayButton(_ title: String, name: String, y: CGFloat, in parent: SKNode) {
+        let tex = Tex("button-356", frames: 2)
+        let button = tex.node()
+        button.name = name
+        button.position = CGPoint(x: 240, y: ppY(y))
+        parent.addChild(button)
+        tex.animate(button, fps: 4)
+        let label = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        label.text = title
+        label.fontSize = 30
+        label.fontColor = .black
+        label.verticalAlignmentMode = .center
+        label.name = name
+        label.position = button.position
+        parent.addChild(label)
+    }
+
+    private func showPauseOverlay() {
+        pausedGame = true
+        AudioManager.shared.playSfx("sfx-scribble")
+        let node = overlayBase()
+        let title = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        title.text = "PAUSED"
+        title.fontSize = 48
+        title.fontColor = .black
+        title.position = CGPoint(x: 240, y: ppY(220))
+        node.addChild(title)
+        overlayButton("RESUME", name: "resume", y: 330, in: node)
+        overlayButton("MUSIC \(AudioManager.shared.musicOn ? "ON" : "OFF")",
+                      name: "toggleMusic", y: 430, in: node)
+        overlayButton("SOUND \(AudioManager.shared.soundOn ? "ON" : "OFF")",
+                      name: "toggleSound", y: 530, in: node)
+        overlayButton("MAIN MENU", name: "toMenu", y: 630, in: node)
+    }
+
+    private func refreshPauseOverlay() {
+        if pausedGame { showPauseOverlay() }
+    }
+
+    private func showEndOverlay() {
+        let node = overlayBase()
+        let titleTex = Tex("title-gameover", frames: 2)
+        let title = titleTex.node()
+        title.position = CGPoint(x: 240, y: ppY(200))
+        node.addChild(title)
+        titleTex.animate(title, fps: 4)
+        let sharkTex = Tex("gameover-lost-shark", frames: 2)
+        let shark = sharkTex.node()
+        shark.position = CGPoint(x: 240, y: ppY(360))
+        node.addChild(shark)
+        sharkTex.animate(shark, fps: 4)
+        let scoreLabel = SKLabelNode(fontNamed: "ChalkboardSE-Bold")
+        scoreLabel.text = "SCORE \(score)   BEST \(bestScore)"
+        scoreLabel.fontSize = 34
+        scoreLabel.fontColor = .black
+        scoreLabel.position = CGPoint(x: 240, y: ppY(500))
+        node.addChild(scoreLabel)
+        overlayButton("TRY AGAIN", name: "tryAgain", y: 600, in: node)
+        overlayButton("MAIN MENU", name: "toMenu", y: 700, in: node)
     }
 }

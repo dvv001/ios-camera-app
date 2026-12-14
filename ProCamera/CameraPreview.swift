@@ -1,138 +1,62 @@
-import SwiftUI
-import AVFoundation
+import SpriteKit
 import UIKit
 
-/// 实时预览 —— 把 AVCaptureVideoPreviewLayer 桥接进 SwiftUI。
-/// 点按手势在图层内换算成设备坐标（0...1），交给 CameraManager 做对焦/测光。
-struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
-    var orientation: AVCaptureVideoOrientation = .portrait
-    /// (devicePoint, layerPoint)：layerPoint 供 UI 画对焦框
-    var onTapDevicePoint: (CGPoint, CGPoint) -> Void
+/// 原 XNA FramesTexture 的等价物：PNG 精灵表按帧数（可多行）切分。
+/// 原图 1 像素 = 1 逻辑点（480x800 坐标系），scale 默认 1。
+struct Tex {
+    let frames: [SKTexture]
+    let frameSize: CGSize
 
-    func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        let tap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleTap(_:))
-        )
-        view.addGestureRecognizer(tap)
-        return view
-    }
-
-    /// 尺寸完全听 SwiftUI 的 frame 提案，不让预览层自带固有尺寸撑大布局。
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PreviewView,
-                      context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    func updateUIView(_ uiView: PreviewView, context: Context) {
-        // 刷新回调闭包：否则 coordinator 持有首次捕获的 @State 旧值，
-        // 点预览收面板等逻辑会拿到过期状态失效
-        context.coordinator.onTap = onTapDevicePoint
-        if uiView.previewLayer.session !== session {
-            uiView.previewLayer.session = session
+    init(_ name: String, frames count: Int = 1, perRow: Int? = nil) {
+        let image = EmbeddedAssets.image(name) ?? UIImage()
+        let base = SKTexture(image: image)
+        base.filteringMode = .linear
+        let cols = perRow ?? count
+        let rows = Int(ceil(Double(count) / Double(cols)))
+        let w = image.size.width / CGFloat(cols)
+        let h = image.size.height / CGFloat(rows)
+        frameSize = CGSize(width: w, height: h)
+        var result: [SKTexture] = []
+        for i in 0..<count {
+            let col = i % cols
+            let row = i / cols
+            // SKTexture rect 原点在左下，精灵表行序自上而下，需翻转
+            let rect = CGRect(x: CGFloat(col) / CGFloat(cols),
+                              y: 1 - CGFloat(row + 1) / CGFloat(rows),
+                              width: 1 / CGFloat(cols),
+                              height: 1 / CGFloat(rows))
+            let t = SKTexture(rect: rect, in: base)
+            t.filteringMode = .linear
+            result.append(t)
         }
-        if let connection = uiView.previewLayer.connection,
-           connection.isVideoOrientationSupported,
-           connection.videoOrientation != orientation {
-            connection.videoOrientation = orientation
-        }
+        frames = result
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onTap: onTapDevicePoint)
+    func node(frame: Int = 0) -> SKSpriteNode {
+        let n = SKSpriteNode(texture: frames[min(frame, frames.count - 1)])
+        n.size = frameSize
+        return n
     }
 
-    final class Coordinator: NSObject {
-        var onTap: (CGPoint, CGPoint) -> Void
-        init(onTap: @escaping (CGPoint, CGPoint) -> Void) { self.onTap = onTap }
-
-        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let view = recognizer.view as? PreviewView else { return }
-            let layerPoint = recognizer.location(in: view)
-            let devicePoint = view.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
-            onTap(devicePoint, layerPoint)
-        }
-    }
-
-    final class PreviewView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer {
-            layer as! AVCaptureVideoPreviewLayer
-        }
+    /// 循环帧动画（手绘抖动感：原游戏多为 2 帧交替）
+    func animate(_ node: SKSpriteNode, fps: Double = 6) {
+        guard frames.count > 1 else { return }
+        node.removeAction(forKey: "frames")
+        node.run(.repeatForever(.animate(with: frames, timePerFrame: 1.0 / fps,
+                                         resize: false, restore: false)),
+                 withKey: "frames")
     }
 }
 
-/// 三分法网格线
-struct GridOverlay: View {
-    var body: some View {
-        GeometryReader { geo in
-            Path { path in
-                let w = geo.size.width
-                let h = geo.size.height
-                for i in 1...2 {
-                    let x = w * CGFloat(i) / 3
-                    path.move(to: CGPoint(x: x, y: 0))
-                    path.addLine(to: CGPoint(x: x, y: h))
-                    let y = h * CGFloat(i) / 3
-                    path.move(to: CGPoint(x: 0, y: y))
-                    path.addLine(to: CGPoint(x: w, y: y))
-                }
-            }
-            .stroke(Color.white.opacity(0.45), lineWidth: 1)
-        }
-    }
-}
+/// 原游戏坐标：左上原点、y 向下、480x800。SpriteKit 左下原点。
+func ppY(_ yFromTop: CGFloat) -> CGFloat { 800 - yFromTop }
 
-/// 全屏叠加图：滤镜预览 / zebra / peaking 共用。
-/// 尺寸显式钉死为传入的整屏 size 并 clipped——scaledToFill 若只给
-/// maxWidth/maxHeight .infinity，图片固有宽高比会把父 ZStack 撑出
-/// 屏幕（build 5 控件右切、预览上下黑边的根因）。
-/// 不拦截触摸，点按对焦与双指变焦仍落到下面的预览层。
-struct OverlayImageView: View {
-    let image: UIImage
-    var opacity: Double = 1
-    let size: CGSize
-
-    var body: some View {
-        Image(uiImage: image)
-            .resizable()
-            .scaledToFill()
-            .frame(width: size.width, height: size.height)
-            .clipped()
-            .opacity(opacity)
-            .allowsHitTesting(false)
-    }
-}
-
-/// 小直方图：bins（通常 64 个）按最大值归一化画竖条。
-struct HistogramView: View {
-    let bins: [Float]
-
-    var body: some View {
-        Canvas { context, size in
-            guard !bins.isEmpty else { return }
-            let peak = max(bins.max() ?? 0, 0.0001)
-            let barWidth = size.width / CGFloat(bins.count)
-            for (index, value) in bins.enumerated() {
-                let fraction = CGFloat(max(0, min(value / peak, 1)))
-                let height = max(1, fraction * size.height)
-                let rect = CGRect(
-                    x: CGFloat(index) * barWidth,
-                    y: size.height - height,
-                    width: max(1, barWidth - 0.5),
-                    height: height
-                )
-                context.fill(Path(rect), with: .color(Color.white.opacity(0.85)))
-            }
-        }
-        .frame(width: 96, height: 40)
-        .padding(4)
-        .background(Color.black.opacity(0.45))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .allowsHitTesting(false)
+extension SKScene {
+    func addPaperBackground() {
+        let paper = Tex("paper").node()
+        paper.size = CGSize(width: 530, height: 850)
+        paper.position = CGPoint(x: 240, y: 400)
+        paper.zPosition = -100
+        addChild(paper)
     }
 }

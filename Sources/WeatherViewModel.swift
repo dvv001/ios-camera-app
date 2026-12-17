@@ -1,101 +1,207 @@
-import Foundation
 import CoreLocation
+import Foundation
+import Observation
+import WeatherKit
 
+@Observable
 @MainActor
-final class WeatherViewModel: ObservableObject {
-    @Published var snapshot: WeatherSnapshot?
-    @Published var isLoading = false
-    @Published var errorMessage: String?
-    @Published var selectedCityName: String = "深圳"
+final class WeatherViewModel {
+    var weather: WeatherSnapshot?
+    var isLoading = false
+    var errorMessage: String?
+    var usingMockData = false
+    var selectedLocation: CLLocation?
+    var selectedCityName = "当前位置"
 
-    private var selectedLocation: CLLocation?
+    private let service = WeatherService.shared
 
-    /// 方案二：免 Key 的 Open-Meteo 实时天气（侧载无 WeatherKit 付费权限）。
     func loadWeather(for location: CLLocation, cityName: String? = nil) async {
         selectedLocation = location
         if let cityName, !cityName.isEmpty {
             selectedCityName = cityName
         }
+
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
 
-        var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
-        components.queryItems = [
-            URLQueryItem(name: "latitude", value: String(location.coordinate.latitude)),
-            URLQueryItem(name: "longitude", value: String(location.coordinate.longitude)),
-            URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,precipitation_probability"),
-            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
-            URLQueryItem(name: "timezone", value: "auto"),
-            URLQueryItem(name: "forecast_days", value: "7")
-        ]
-        guard let url = components.url else {
-            errorMessage = "请求地址无效"
-            return
-        }
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                errorMessage = "天气服务返回异常，请稍后重试。"
-                return
-            }
-            let decoded = try JSONDecoder().decode(OpenMeteoResponse.self, from: data)
-            snapshot = Self.map(decoded, cityName: selectedCityName)
+            let result = try await service.weather(for: location)
+            self.weather = Self.mapToSnapshot(result, cityName: selectedCityName)
+            self.usingMockData = false
         } catch {
-            errorMessage = "获取天气失败：\(error.localizedDescription)"
+            self.errorMessage = "WeatherKit 请求失败：\(error.localizedDescription)"
+            if self.weather == nil {
+                loadMockData(cityName: selectedCityName)
+            }
         }
+
+        isLoading = false
     }
 
-    func loadDefaultCity() async {
-        // 深圳（用户所在地）作为定位未授权/失败时的默认城市
-        await loadWeather(for: CLLocation(latitude: 22.5431, longitude: 114.0579), cityName: "深圳")
-    }
-
-    func refresh() async {
+    func refresh(using locationManager: LocationManager) async {
         if let selectedLocation {
             await loadWeather(for: selectedLocation, cityName: selectedCityName)
+        } else if let current = locationManager.location {
+            await loadWeather(for: current, cityName: locationManager.cityName ?? "当前位置")
         } else {
-            await loadDefaultCity()
+            locationManager.requestPermissionAndLocate()
         }
     }
 
-    private static func map(_ r: OpenMeteoResponse, cityName: String) -> WeatherSnapshot {
-        let nowHourPrefix = String(r.hourly.time.first?.prefix(13) ?? "")
-        _ = nowHourPrefix
-        // 取未来 24 小时：从当前整点起
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd'T'HH"
-        let currentHour = formatter.string(from: Date())
-        var startIndex = r.hourly.time.firstIndex(where: { $0.hasPrefix(currentHour) }) ?? 0
-        if startIndex >= r.hourly.time.count { startIndex = 0 }
-        let hourly: [HourlyForecast] = (startIndex..<min(startIndex + 24, r.hourly.time.count)).map { i in
-            HourlyForecast(
-                time: String(r.hourly.time[i].suffix(5)),
-                temperature: r.hourly.temperature2m[i],
-                weatherCode: r.hourly.weatherCode[i],
-                precipitationProbability: r.hourly.precipitationProbability[i] ?? 0
+    func loadMockData(cityName: String = "旧金山") {
+        let now = Date()
+        let calendar = Calendar.current
+        let hourFormatter = DateFormatter()
+        hourFormatter.dateFormat = "HH时"
+
+        let weekdayFormatter = DateFormatter()
+        weekdayFormatter.locale = Locale(identifier: "zh_CN")
+        weekdayFormatter.dateFormat = "EEE"
+
+        let hourlySymbols = [
+            "sun.max.fill", "sun.max.fill", "cloud.sun.fill", "cloud.sun.fill",
+            "cloud.fill", "cloud.drizzle.fill", "cloud.rain.fill", "cloud.sun.fill"
+        ]
+
+        let hourly: [HourlyWeatherItem] = (0..<24).map { offset in
+            let date = calendar.date(byAdding: .hour, value: offset, to: now) ?? now
+            let temp = 18.0 + sin(Double(offset) / 4.0) * 5.0
+            let symbol = hourlySymbols[offset % hourlySymbols.count]
+            let rain = (offset % 7 == 5 || offset % 7 == 6) ? 0.35 : 0.05
+            return HourlyWeatherItem(
+                id: date,
+                hourLabel: offset == 0 ? "现在" : hourFormatter.string(from: date),
+                symbolName: symbol,
+                temperature: temp,
+                precipitationChance: rain
             )
         }
-        let daily: [DailyForecast] = r.daily.time.indices.map { i in
-            DailyForecast(
-                date: String(r.daily.time[i].suffix(5)),
-                weatherCode: r.daily.weatherCode[i],
-                tempMax: r.daily.temperature2mMax[i],
-                tempMin: r.daily.temperature2mMin[i],
-                precipitationProbabilityMax: r.daily.precipitationProbabilityMax[i] ?? 0
+
+        let dailyRanges: [(Double, Double, String, Double)] = [
+            (13, 22, "sun.max.fill", 0.05),
+            (12, 21, "cloud.sun.fill", 0.10),
+            (11, 18, "cloud.rain.fill", 0.65),
+            (10, 17, "cloud.drizzle.fill", 0.40),
+            (12, 20, "cloud.sun.fill", 0.10),
+            (14, 24, "sun.max.fill", 0.00),
+            (15, 25, "sun.max.fill", 0.00),
+            (13, 22, "cloud.sun.fill", 0.15),
+            (11, 19, "cloud.fill", 0.25),
+            (12, 21, "sun.max.fill", 0.05)
+        ]
+
+        let daily: [DailyWeatherItem] = dailyRanges.enumerated().map { index, item in
+            let date = calendar.date(byAdding: .day, value: index, to: now) ?? now
+            return DailyWeatherItem(
+                id: date,
+                dayLabel: index == 0 ? "今天" : weekdayFormatter.string(from: date),
+                symbolName: item.2,
+                lowTemperature: item.0,
+                highTemperature: item.1,
+                precipitationChance: item.3,
+                isToday: index == 0
             )
         }
+
+        weather = WeatherSnapshot(
+            cityName: cityName,
+            condition: .clear,
+            conditionDescription: "晴朗",
+            symbolName: "sun.max.fill",
+            isDaylight: true,
+            temperature: 20,
+            feelsLike: 19,
+            highTemperature: 22,
+            lowTemperature: 13,
+            humidity: 0.56,
+            uvIndex: 6,
+            uvCategory: "较高",
+            windSpeedKmh: 14,
+            windDirection: "西北偏西",
+            visibilityKm: 16.0,
+            pressureHpa: 1016,
+            pressureTrend: "气压平稳",
+            sunrise: calendar.date(bySettingHour: 7, minute: 12, second: 0, of: now),
+            sunset: calendar.date(bySettingHour: 17, minute: 48, second: 0, of: now),
+            hourlyForecast: hourly,
+            dailyForecast: daily,
+            updatedAt: now
+        )
+        usingMockData = true
+    }
+
+    static var preview: WeatherViewModel {
+        let vm = WeatherViewModel()
+        vm.loadMockData(cityName: "上海")
+        return vm
+    }
+
+    // MARK: - Mapping Helpers
+
+    private static func mapToSnapshot(_ weather: Weather, cityName: String) -> WeatherSnapshot {
+        let current = weather.currentWeather
+        let calendar = Calendar.current
+
+        let hourFormatter = DateFormatter()
+        hourFormatter.dateFormat = "HH时"
+
+        let weekdayFormatter = DateFormatter()
+        weekdayFormatter.locale = Locale(identifier: "zh_CN")
+        weekdayFormatter.dateFormat = "EEE"
+
+        let now = Date()
+        let hourly = weather.hourlyForecast.forecast
+            .filter { $0.date >= now.addingTimeInterval(-3600) }
+            .prefix(24)
+            .enumerated()
+            .map { index, hour in
+                HourlyWeatherItem(
+                    id: hour.date,
+                    hourLabel: index == 0 ? "现在" : hourFormatter.string(from: hour.date),
+                    symbolName: hour.symbolName,
+                    temperature: hour.temperature.converted(to: .celsius).value,
+                    precipitationChance: hour.precipitationChance
+                )
+            }
+
+        let daily = weather.dailyForecast.forecast.prefix(10).map { day in
+            let isToday = calendar.isDateInToday(day.date)
+            return DailyWeatherItem(
+                id: day.date,
+                dayLabel: isToday ? "今天" : weekdayFormatter.string(from: day.date),
+                symbolName: day.symbolName,
+                lowTemperature: day.lowTemperature.converted(to: .celsius).value,
+                highTemperature: day.highTemperature.converted(to: .celsius).value,
+                precipitationChance: day.precipitationChance,
+                isToday: isToday
+            )
+        }
+
+        let today = weather.dailyForecast.forecast.first
+
         return WeatherSnapshot(
             cityName: cityName,
-            temperature: r.current.temperature2m,
-            apparentTemperature: r.current.apparentTemperature,
-            humidity: r.current.relativeHumidity2m,
-            windSpeed: r.current.windSpeed10m,
-            weatherCode: r.current.weatherCode,
-            isDay: r.current.isDay == 1,
-            hourly: hourly,
-            daily: daily
+            condition: current.condition,
+            conditionDescription: current.condition.description,
+            symbolName: current.symbolName,
+            isDaylight: current.isDaylight,
+            temperature: current.temperature.converted(to: .celsius).value,
+            feelsLike: current.apparentTemperature.converted(to: .celsius).value,
+            highTemperature: today?.highTemperature.converted(to: .celsius).value ?? current.temperature.converted(to: .celsius).value,
+            lowTemperature: today?.lowTemperature.converted(to: .celsius).value ?? current.temperature.converted(to: .celsius).value,
+            humidity: current.humidity,
+            uvIndex: current.uvIndex.value,
+            uvCategory: current.uvIndex.category.description,
+            windSpeedKmh: current.wind.speed.converted(to: .kilometersPerHour).value,
+            windDirection: current.wind.compassDirection.description,
+            visibilityKm: current.visibility.converted(to: .kilometers).value,
+            pressureHpa: current.pressure.converted(to: .hectopascals).value,
+            pressureTrend: current.pressureTrend.description,
+            sunrise: today?.sun.sunrise,
+            sunset: today?.sun.sunset,
+            hourlyForecast: Array(hourly),
+            dailyForecast: Array(daily),
+            updatedAt: current.date
         )
     }
 }

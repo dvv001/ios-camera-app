@@ -1,20 +1,23 @@
 name: ProCamera
+
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+
 settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "1"
     GENERATE_INFOPLIST_FILE: NO
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGN_IDENTITY: ""
+
 targets:
   ProCamera:
     type: application
@@ -22,13 +25,6 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
-      - path: Assets.xcassets
-    preBuildScripts:
-      - name: Decode AppIcon
-        basedOnDependencyAnalysis: false
-        script: |
-          mkdir -p "$SRCROOT/Assets.xcassets/AppIcon.appiconset"
-          base64 -D -i "$SRCROOT/AppIcon1024.png.b64" -o "$SRCROOT/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png"
     info:
       path: Resources/Info.plist
       properties:
@@ -48,5 +44,3 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_PREVIEWS: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-
-# weather-app build retry (runner capacity)

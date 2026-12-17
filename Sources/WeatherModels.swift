@@ -1,122 +1,154 @@
 import Foundation
+import SwiftUI
+import WeatherKit
 
-struct WeatherSnapshot: Identifiable {
+struct WeatherSnapshot: Equatable {
+    let cityName: String
+    let condition: WeatherCondition
+    let conditionDescription: String
+    let symbolName: String
+    let isDaylight: Bool
+    let temperature: Double
+    let feelsLike: Double
+    let highTemperature: Double
+    let lowTemperature: Double
+    let humidity: Double          // 0.0 ... 1.0
+    let uvIndex: Int
+    let uvCategory: String
+    let windSpeedKmh: Double
+    let windDirection: String
+    let visibilityKm: Double
+    let pressureHpa: Double
+    let pressureTrend: String
+    let sunrise: Date?
+    let sunset: Date?
+    let hourlyForecast: [HourlyWeatherItem]
+    let dailyForecast: [DailyWeatherItem]
+    let updatedAt: Date
+
+    var globalDailyMin: Double {
+        dailyForecast.map(\.lowTemperature).min() ?? lowTemperature
+    }
+
+    var globalDailyMax: Double {
+        dailyForecast.map(\.highTemperature).max() ?? highTemperature
+    }
+
+    var metrics: [WeatherMetricItem] {
+        [
+            WeatherMetricItem(
+                title: "体感温度",
+                systemImage: "thermometer.medium",
+                value: "\(Int(feelsLike.rounded()))°",
+                subtitle: feelsLike > temperature + 1 ? "体感偏热" : (feelsLike < temperature - 1 ? "风寒偏凉" : "与实际温度相近")
+            ),
+            WeatherMetricItem(
+                title: "湿度",
+                systemImage: "humidity.fill",
+                value: "\(Int((humidity * 100).rounded()))%",
+                subtitle: humidity > 0.7 ? "空气较潮湿" : (humidity < 0.35 ? "空气较干燥" : "舒适区间")
+            ),
+            WeatherMetricItem(
+                title: "紫外线指数",
+                systemImage: "sun.max.fill",
+                value: "\(uvIndex)",
+                subtitle: uvCategory
+            ),
+            WeatherMetricItem(
+                title: "风速",
+                systemImage: "wind",
+                value: "\(Int(windSpeedKmh.rounded())) km/h",
+                subtitle: "风向 \(windDirection)"
+            ),
+            WeatherMetricItem(
+                title: "能见度",
+                systemImage: "eye.fill",
+                value: String(format: "%.1f km", visibilityKm),
+                subtitle: visibilityKm >= 10 ? "视野清晰" : "视野一般"
+            ),
+            WeatherMetricItem(
+                title: "气压",
+                systemImage: "gauge.with.dots.needle.bottom.50percent",
+                value: "\(Int(pressureHpa.rounded())) hPa",
+                subtitle: pressureTrend
+            ),
+            WeatherMetricItem(
+                title: "日出",
+                systemImage: "sunrise.fill",
+                value: sunrise.map(Self.timeFormatter.string) ?? "--:--",
+                subtitle: "清晨"
+            ),
+            WeatherMetricItem(
+                title: "日落",
+                systemImage: "sunset.fill",
+                value: sunset.map(Self.timeFormatter.string) ?? "--:--",
+                subtitle: "傍晚"
+            )
+        ]
+    }
+
+    var skyGradientColors: [Color] {
+        SkyTheme.colors(for: condition, isDaylight: isDaylight)
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+}
+
+struct HourlyWeatherItem: Identifiable, Equatable {
+    let id: Date
+    let hourLabel: String
+    let symbolName: String
+    let temperature: Double
+    let precipitationChance: Double
+}
+
+struct DailyWeatherItem: Identifiable, Equatable {
+    let id: Date
+    let dayLabel: String
+    let symbolName: String
+    let lowTemperature: Double
+    let highTemperature: Double
+    let precipitationChance: Double
+    let isToday: Bool
+}
+
+struct WeatherMetricItem: Identifiable, Equatable {
     let id = UUID()
-    var cityName: String
-    var temperature: Double
-    var apparentTemperature: Double
-    var humidity: Int
-    var windSpeed: Double
-    var weatherCode: Int
-    var isDay: Bool
-    var hourly: [HourlyForecast]
-    var daily: [DailyForecast]
-
-    var conditionText: String { WeatherCodeMapper.text(for: weatherCode) }
-    var symbolName: String { WeatherCodeMapper.symbol(for: weatherCode, isDay: isDay) }
+    let title: String
+    let systemImage: String
+    let value: String
+    let subtitle: String
 }
 
-struct HourlyForecast: Identifiable {
-    let id = UUID()
-    var time: String
-    var temperature: Double
-    var weatherCode: Int
-    var precipitationProbability: Int
-    var symbolName: String { WeatherCodeMapper.symbol(for: weatherCode, isDay: true) }
-}
-
-struct DailyForecast: Identifiable {
-    let id = UUID()
-    var date: String
-    var weatherCode: Int
-    var tempMax: Double
-    var tempMin: Double
-    var precipitationProbabilityMax: Int
-    var symbolName: String { WeatherCodeMapper.symbol(for: weatherCode, isDay: true) }
-}
-
-enum WeatherCodeMapper {
-    static func text(for code: Int) -> String {
-        switch code {
-        case 0: return "晴"
-        case 1: return "晴间多云"
-        case 2: return "多云"
-        case 3: return "阴"
-        case 45, 48: return "雾"
-        case 51, 53, 55: return "毛毛雨"
-        case 56, 57: return "冻毛毛雨"
-        case 61, 63, 65: return "雨"
-        case 66, 67: return "冻雨"
-        case 71, 73, 75, 77: return "雪"
-        case 80, 81, 82: return "阵雨"
-        case 85, 86: return "阵雪"
-        case 95: return "雷阵雨"
-        case 96, 99: return "雷阵雨伴冰雹"
-        default: return "未知"
+enum SkyTheme {
+    static func colors(for condition: WeatherCondition, isDaylight: Bool) -> [Color] {
+        switch condition {
+        case .clear, .mostlyClear, .hot:
+            if isDaylight {
+                return [Color(red: 0.14, green: 0.44, blue: 0.78), Color(red: 0.35, green: 0.65, blue: 0.90)]
+            } else {
+                return [Color(red: 0.05, green: 0.09, blue: 0.22), Color(red: 0.14, green: 0.20, blue: 0.38)]
+            }
+        case .partlyCloudy, .mostlyCloudy, .cloudy, .foggy, .haze, .smoky, .blowingDust:
+            if isDaylight {
+                return [Color(red: 0.29, green: 0.42, blue: 0.56), Color(red: 0.52, green: 0.62, blue: 0.72)]
+            } else {
+                return [Color(red: 0.10, green: 0.13, blue: 0.20), Color(red: 0.22, green: 0.26, blue: 0.34)]
+            }
+        case .rain, .heavyRain, .drizzle, .thunderstorms, .strongStorms, .isolatedThunderstorms, .scatteredThunderstorms, .sunShowers:
+            return [Color(red: 0.13, green: 0.21, blue: 0.32), Color(red: 0.26, green: 0.35, blue: 0.45)]
+        case .snow, .heavySnow, .flurries, .sleet, .freezingRain, .freezingDrizzle, .blizzard, .wintryMix, .sunFlurries:
+            return [Color(red: 0.34, green: 0.45, blue: 0.58), Color(red: 0.62, green: 0.71, blue: 0.80)]
+        default:
+            if isDaylight {
+                return [Color(red: 0.18, green: 0.45, blue: 0.74), Color(red: 0.40, green: 0.64, blue: 0.86)]
+            } else {
+                return [Color(red: 0.07, green: 0.11, blue: 0.24), Color(red: 0.17, green: 0.24, blue: 0.39)]
+            }
         }
     }
-
-    static func symbol(for code: Int, isDay: Bool) -> String {
-        switch code {
-        case 0: return isDay ? "sun.max.fill" : "moon.stars.fill"
-        case 1, 2: return isDay ? "cloud.sun.fill" : "cloud.moon.fill"
-        case 3: return "cloud.fill"
-        case 45, 48: return "cloud.fog.fill"
-        case 51, 53, 55, 56, 57: return "cloud.drizzle.fill"
-        case 61, 63, 65, 66, 67, 80, 81, 82: return "cloud.rain.fill"
-        case 71, 73, 75, 77, 85, 86: return "cloud.snow.fill"
-        case 95, 96, 99: return "cloud.bolt.rain.fill"
-        default: return "cloud.fill"
-        }
-    }
-}
-
-// MARK: - Open-Meteo response (parallel arrays)
-
-struct OpenMeteoResponse: Decodable {
-    struct Current: Decodable {
-        let temperature2m: Double
-        let relativeHumidity2m: Int
-        let apparentTemperature: Double
-        let isDay: Int
-        let weatherCode: Int
-        let windSpeed10m: Double
-        enum CodingKeys: String, CodingKey {
-            case temperature2m = "temperature_2m"
-            case relativeHumidity2m = "relative_humidity_2m"
-            case apparentTemperature = "apparent_temperature"
-            case isDay = "is_day"
-            case weatherCode = "weather_code"
-            case windSpeed10m = "wind_speed_10m"
-        }
-    }
-    struct Hourly: Decodable {
-        let time: [String]
-        let temperature2m: [Double]
-        let weatherCode: [Int]
-        let precipitationProbability: [Int?]
-        enum CodingKeys: String, CodingKey {
-            case time
-            case temperature2m = "temperature_2m"
-            case weatherCode = "weather_code"
-            case precipitationProbability = "precipitation_probability"
-        }
-    }
-    struct Daily: Decodable {
-        let time: [String]
-        let weatherCode: [Int]
-        let temperature2mMax: [Double]
-        let temperature2mMin: [Double]
-        let precipitationProbabilityMax: [Int?]
-        enum CodingKeys: String, CodingKey {
-            case time
-            case weatherCode = "weather_code"
-            case temperature2mMax = "temperature_2m_max"
-            case temperature2mMin = "temperature_2m_min"
-            case precipitationProbabilityMax = "precipitation_probability_max"
-        }
-    }
-    let current: Current
-    let hourly: Hourly
-    let daily: Daily
 }

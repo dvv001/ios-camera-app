@@ -31,3 +31,5 @@ targets:
         INFOPLIST_FILE: Resources/Info.plist
         ENABLE_PREVIEWS: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+
+# weather-app build retry (runner capacity)

@@ -2,38 +2,32 @@ name: ProCamera
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
 targets:
   ProCamera:
     type: application
     platform: iOS
+    deploymentTarget: "17.0"
     sources:
-      - ProCamera
+      - path: Sources
     info:
-      path: ProCamera/Info.plist
-      properties:
-        CFBundleDisplayName: ProCamera
-        # 缺 UILaunchScreen 时 iOS 按兼容模式 letterbox 运行（上下黑边+整体放大），
-        # 这是 build 5/6 黑边与控件显大的根因；空 dict 即声明支持原生全屏
-        UILaunchScreen: {}
-        CFBundleDevelopmentRegion: zh-Hans
-        CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        NSCameraUsageDescription: ProCamera 需要使用相机来拍照和录像。
-        NSMicrophoneUsageDescription: ProCamera 需要使用麦克风为录像录音。
-        NSPhotoLibraryAddUsageDescription: ProCamera 需要把照片保存到你的相册。
-        NSPhotoLibraryUsageDescription: ProCamera 会把照片归档到相册中的 ProCamera 相簿。
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
+      path: Resources/Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.procamera
-        TARGETED_DEVICE_FAMILY: "1"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "8"
+        PRODUCT_NAME: ProCamera
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.weatherapp
+        INFOPLIST_FILE: Resources/Info.plist
+        ENABLE_PREVIEWS: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"

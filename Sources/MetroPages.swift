@@ -13,7 +13,7 @@ struct AboutPage: View {
     @State private var tab = 0 // 0 about, 1 changelog
 
     private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.4"
     }
 
     // Official Pivot header metrics: headers measured with the same
@@ -180,6 +180,12 @@ struct AboutPage: View {
 
     private var changelogContent: some View {
         VStack(alignment: .leading, spacing: 20) {
+            changelogEntry(
+                version: "[1.2.4]",
+                sections: [("Changed", [
+                    "Faster slide-in fly-in: no hold before lines fly, shorter settle",
+                    "Swiping mid-fly-in no longer ghosts the leaving page"
+                ])])
             changelogEntry(
                 version: "[1.2.3]",
                 sections: [("Fixed", [

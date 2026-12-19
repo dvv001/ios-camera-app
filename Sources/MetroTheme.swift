@@ -65,15 +65,23 @@ struct MetroLargeValue: View {
     }
 }
 
-// Official Windows Phone Toolkit SlideInEffect, translated
-// parameter-for-parameter (microsoftarchive/WindowsPhoneToolkit,
-// Microsoft.Phone.Controls.Toolkit/Effects/SlideInEffect.cs,
-// Ms-PL). Official constants, no invented values:
+// Windows Phone Toolkit SlideInEffect (microsoftarchive/
+// WindowsPhoneToolkit, Microsoft.Phone.Controls.Toolkit/Effects/
+// SlideInEffect.cs, Ms-PL), sped up at the user's explicit
+// approval on 2026-12-20 ("改快：停頓同收尾縮短") because the
+// official timeline felt slow on iPhone. Deviations from the
+// official constants, user-approved:
+//   BeginTime hold 350ms -> 0 (fly-in starts immediately)
+//   BreakTime 420ms -> 70ms (the official 70ms linear segment
+//     keeps its duration, just shifted to start at 0)
+//   EndTime 1050ms -> 370ms (exponential settle segment
+//     630ms -> 300ms)
+//   Total 1050ms -> 370ms (within the approved ~0.7s budget).
+// Everything else stays official:
 //   ProportionalOffset = 50.0 per LineIndex
-//   BeginTime = 350ms (hold at full offset)
-//   BreakTime = 420ms (linear to 90% of offset remaining:
-//     ExponentialInterpolationWeight = 0.90)
-//   EndTime = 1050ms (ExponentialEase EaseOut, Exponent = 5, to 0)
+//   Linear segment to 90% of offset remaining
+//     (ExponentialInterpolationWeight = 0.90)
+//   ExponentialEase EaseOut, Exponent = 5, to 0
 //   Direction: fromRight ? +offset : -offset, decided by the
 //     Pivot SelectionChanged / manipulation direction.
 //   No opacity animation in the official effect.
@@ -83,7 +91,7 @@ struct MetroLargeValue: View {
 // the official ExponentialEase (Exponent 5) endpoint derivatives
 // (5e^5/(e^5-1) at t=0, 5/(e^5-1) at t=1) scaled by the segment
 // distance/duration; that curve-shape mapping is the only
-// translation approximation, all timings/offsets are official.
+// translation approximation.
 struct SlideIn: ViewModifier {
     let lineIndex: Int
     /// Activation counter of the owning Pivot page; -1 while the
@@ -98,56 +106,76 @@ struct SlideIn: ViewModifier {
     // ghost duplicate of each line during the animation; one
     // offset on one copy cannot duplicate.
     @State private var offset: CGFloat = 0
-    @State private var replay = 0
+    // One generation counter for both replay and cancel: bumping
+    // it cancels the previous .task, so a page switch mid-fly-in
+    // kills the pending segments instead of letting them land
+    // on top of the entering page (ghosting).
+    @State private var generation = 0
+    @State private var playing = false
 
     private var fromOffset: CGFloat {
         direction * CGFloat(lineIndex) * 40.625 // 50px scaled
+    }
+
+    // Instantly rest at offset 0, cancelling any in-flight
+    // CoreAnimation interpolation of the offset.
+    private func snapToRest() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { offset = 0 }
     }
 
     func body(content: Content) -> some View {
         content
             .offset(x: offset)
             .onAppear {
-                if trigger >= 0 { replay += 1 }
+                if trigger >= 0 {
+                    playing = true
+                    generation += 1
+                }
             }
             .onChange(of: trigger) { _, newTrigger in
-                guard newTrigger >= 0 else { return }
-                replay += 1
+                if newTrigger >= 0 {
+                    playing = true
+                    generation += 1
+                } else {
+                    // Page deselected mid-fly-in: cancel the
+                    // animation and rest immediately, so the
+                    // leaving page never ghosts over the
+                    // entering one.
+                    playing = false
+                    generation += 1
+                    snapToRest()
+                }
             }
-            .task(id: replay) {
-                guard replay > 0 else { return }
-                // Official timeline, unchanged: hold at full
-                // offset to 350ms, linear to 90% remaining at
-                // 420ms, ExponentialEase EaseOut Exponent 5 to
-                // 0 at 1050ms. The timing curve's endpoint
-                // slopes match the official exponential
+            .task(id: generation) {
+                guard playing, generation > 0 else { return }
+                // Sped-up timeline (user-approved deviation,
+                // see header comment): no hold, linear to 90%
+                // remaining at 70ms, ExponentialEase EaseOut
+                // Exponent 5 to 0 at 370ms. The timing curve's
+                // endpoint slopes match the official exponential
                 // derivatives (see header comment).
                 // Performance: the only animated property is
                 // .offset (a render-server transform; SwiftUI
                 // does not re-evaluate this body per frame, the
-                // interpolation runs in CoreAnimation). Segment
-                // starts are scheduled against absolute deadlines
-                // from one start instant instead of chained
-                // relative sleeps, so scheduler jitter in the
-                // 350ms hold cannot push the 420ms break late
-                // and make the fly-in feel a half-beat behind.
+                // interpolation runs in CoreAnimation). The
+                // segment boundary is scheduled against an
+                // absolute deadline from one start instant
+                // instead of chained relative sleeps.
                 let start = ContinuousClock.now
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { offset = fromOffset }
-                try? await Task.sleep(
-                    until: start.advanced(by: .milliseconds(350)),
-                    clock: .continuous)
-                guard !Task.isCancelled else { return }
                 withAnimation(.linear(duration: 0.07)) {
                     offset = fromOffset * 0.90
                 }
                 try? await Task.sleep(
-                    until: start.advanced(by: .milliseconds(420)),
+                    until: start.advanced(by: .milliseconds(70)),
                     clock: .continuous)
                 guard !Task.isCancelled else { return }
                 withAnimation(.timingCurve(0.1, 0.503, 0.9, 0.9966,
-                                           duration: 0.63)) {
+                                           duration: 0.30)) {
                     offset = 0
                 }
             }

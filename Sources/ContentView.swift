@@ -27,7 +27,7 @@ import UIKit
 //    (right now), and title offset is driven by the same fractional
 //    progress = contentOffset.x / bounds.width.
 
-private enum PivotPage: Int, CaseIterable {
+enum PivotPage: Int, CaseIterable {
     case rightNow, next12Hours, next7Days
     var title: String {
         switch self {

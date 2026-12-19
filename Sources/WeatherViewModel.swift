@@ -150,6 +150,7 @@ final class WeatherViewModel {
             let pressure: Double
             let windSpeed: Double
             let windDirection: Double
+            let precipitation: Double?
 
             enum CodingKeys: String, CodingKey {
                 case time
@@ -161,6 +162,7 @@ final class WeatherViewModel {
                 case pressure = "pressure_msl"
                 case windSpeed = "wind_speed_10m"
                 case windDirection = "wind_direction_10m"
+                case precipitation
             }
         }
 
@@ -175,6 +177,7 @@ final class WeatherViewModel {
             let uvIndex: [Double?]
             let pressure: [Double?]
             let isDay: [Int]
+            let windDirection: [Double?]
 
             enum CodingKeys: String, CodingKey {
                 case time
@@ -187,6 +190,7 @@ final class WeatherViewModel {
                 case uvIndex = "uv_index"
                 case pressure = "pressure_msl"
                 case isDay = "is_day"
+                case windDirection = "wind_direction_10m"
             }
         }
 
@@ -200,6 +204,7 @@ final class WeatherViewModel {
             let precipitationProbabilityMax: [Double?]
             let humidityMean: [Double?]
             let windSpeedMax: [Double?]
+            let windDirectionDominant: [Double?]
 
             enum CodingKeys: String, CodingKey {
                 case time
@@ -211,6 +216,7 @@ final class WeatherViewModel {
                 case precipitationProbabilityMax = "precipitation_probability_max"
                 case humidityMean = "relative_humidity_2m_mean"
                 case windSpeedMax = "wind_speed_10m_max"
+                case windDirectionDominant = "wind_direction_10m_dominant"
             }
         }
 
@@ -230,9 +236,9 @@ final class WeatherViewModel {
         components.queryItems = [
             URLQueryItem(name: "latitude", value: String(location.coordinate.latitude)),
             URLQueryItem(name: "longitude", value: String(location.coordinate.longitude)),
-            URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,precipitation_probability,relative_humidity_2m,wind_speed_10m,visibility,uv_index,pressure_msl,is_day"),
-            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,relative_humidity_2m_mean,wind_speed_10m_max"),
+            URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m"),
+            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,precipitation_probability,relative_humidity_2m,wind_speed_10m,wind_direction_10m,visibility,uv_index,pressure_msl,is_day"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,relative_humidity_2m_mean,wind_speed_10m_max,wind_direction_10m_dominant"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "10")
         ]
@@ -330,7 +336,7 @@ final class WeatherViewModel {
         let hourlyDates = response.hourly.time.map { dateTimeFormatter.date(from: $0) ?? now }
         let startIndex = hourlyDates.firstIndex(where: { $0 >= now.addingTimeInterval(-3600) }) ?? 0
         let hourly: [HourlyWeatherItem] = (startIndex..<min(startIndex + 24, hourlyDates.count)).enumerated().map { offset, index in
-            HourlyWeatherItem(
+            var item = HourlyWeatherItem(
                 id: hourlyDates[index],
                 hourLabel: offset == 0 ? "现在" : hourFormatter.string(from: hourlyDates[index]),
                 symbolName: symbolName(forWMOCode: response.hourly.weatherCode[index], isDaylight: response.hourly.isDay[index] != 0),
@@ -339,6 +345,9 @@ final class WeatherViewModel {
                 humidity: (response.hourly.humidity[index] ?? 0) / 100,
                 windSpeedKmh: response.hourly.windSpeed[index] ?? 0
             )
+            item.weatherCode = response.hourly.weatherCode[index]
+            item.windDirectionDegrees = response.hourly.windDirection[index] ?? 0
+            return item
         }
 
         let daily: [DailyWeatherItem] = response.daily.time.indices.map { index in
@@ -355,6 +364,9 @@ final class WeatherViewModel {
                 maxWindSpeedKmh: response.daily.windSpeedMax[index] ?? 0,
                 isToday: isToday
             )
+            item.weatherCode = response.daily.weatherCode[index]
+            item.windDirectionDegrees = response.daily.windDirectionDominant[index] ?? 0
+            return item
         }
 
         let nearestHourIndex = hourlyDates.indices.min(by: {
@@ -372,7 +384,7 @@ final class WeatherViewModel {
             }
         }
 
-        return WeatherSnapshot(
+        var snapshot = WeatherSnapshot(
             cityName: cityName,
             condition: condition,
             conditionDescription: conditionDescription,
@@ -396,5 +408,9 @@ final class WeatherViewModel {
             dailyForecast: daily,
             updatedAt: dateTimeFormatter.date(from: current.time) ?? now
         )
+        snapshot.weatherCode = current.weatherCode
+        snapshot.precipitationMm = current.precipitation ?? 0
+        snapshot.windDirectionDegrees = current.windDirection
+        return snapshot
     }
 }

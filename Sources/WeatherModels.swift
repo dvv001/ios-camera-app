@@ -25,6 +25,9 @@ struct WeatherSnapshot: Equatable {
     let hourlyForecast: [HourlyWeatherItem]
     let dailyForecast: [DailyWeatherItem]
     let updatedAt: Date
+    var weatherCode: Int = 2
+    var precipitationMm: Double = 0
+    var windDirectionDegrees: Double = 0
 
     var globalDailyMin: Double {
         dailyForecast.map(\.lowTemperature).min() ?? lowTemperature
@@ -106,6 +109,8 @@ struct HourlyWeatherItem: Identifiable, Equatable {
     let precipitationChance: Double
     let humidity: Double          // 0.0 ... 1.0
     let windSpeedKmh: Double
+    var weatherCode: Int = 2
+    var windDirectionDegrees: Double = 0
 }
 
 struct DailyWeatherItem: Identifiable, Equatable {
@@ -118,6 +123,8 @@ struct DailyWeatherItem: Identifiable, Equatable {
     let averageHumidity: Double   // 0.0 ... 1.0
     let maxWindSpeedKmh: Double
     let isToday: Bool
+    var weatherCode: Int = 2
+    var windDirectionDegrees: Double = 0
 }
 
 struct WeatherMetricItem: Identifiable, Equatable {

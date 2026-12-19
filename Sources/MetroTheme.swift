@@ -93,6 +93,11 @@ struct SlideIn: ViewModifier {
     /// +1 entering from the right (swipe left / forward),
     /// -1 entering from the left (official fromRight sign).
     var direction: CGFloat = 1
+    // Single rendered copy, moved by one offset state. The old
+    // keyframeAnimator + rootView-rebuild combination left a
+    // ghost duplicate of each line during the animation; one
+    // offset on one copy cannot duplicate.
+    @State private var offset: CGFloat = 0
     @State private var replay = 0
 
     private var fromOffset: CGFloat {
@@ -101,25 +106,50 @@ struct SlideIn: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .keyframeAnimator(initialValue: fromOffset, trigger: replay) { view, offset in
-                view.offset(x: offset)
-            } keyframes: { _ in
-                KeyframeTrack {
-                    // 0 -> 350ms: hold (BeginTime)
-                    LinearKeyframe(fromOffset, duration: 0.35)
-                    // 350 -> 420ms: linear to 90% remaining
-                    LinearKeyframe(fromOffset * 0.90, duration: 0.07)
-                    // 420 -> 1050ms: ExponentialEase EaseOut
-                    // Exponent 5 to 0 (endpoint velocities above)
-                    CubicKeyframe(0, duration: 0.63,
-                                  startVelocity: -7.19 * Double(fromOffset),
-                                  endVelocity: -0.049 * Double(fromOffset))
-                }
+            .offset(x: offset)
+            .onAppear {
+                if trigger >= 0 { replay += 1 }
             }
-            .onAppear { replay += 1 }
             .onChange(of: trigger) { _, newTrigger in
                 guard newTrigger >= 0 else { return }
                 replay += 1
+            }
+            .task(id: replay) {
+                guard replay > 0 else { return }
+                // Official timeline, unchanged: hold at full
+                // offset to 350ms, linear to 90% remaining at
+                // 420ms, ExponentialEase EaseOut Exponent 5 to
+                // 0 at 1050ms. The timing curve's endpoint
+                // slopes match the official exponential
+                // derivatives (see header comment).
+                // Performance: the only animated property is
+                // .offset (a render-server transform; SwiftUI
+                // does not re-evaluate this body per frame, the
+                // interpolation runs in CoreAnimation). Segment
+                // starts are scheduled against absolute deadlines
+                // from one start instant instead of chained
+                // relative sleeps, so scheduler jitter in the
+                // 350ms hold cannot push the 420ms break late
+                // and make the fly-in feel a half-beat behind.
+                let start = ContinuousClock.now
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { offset = fromOffset }
+                try? await Task.sleep(
+                    until: start.advanced(by: .milliseconds(350)),
+                    clock: .continuous)
+                guard !Task.isCancelled else { return }
+                withAnimation(.linear(duration: 0.07)) {
+                    offset = fromOffset * 0.90
+                }
+                try? await Task.sleep(
+                    until: start.advanced(by: .milliseconds(420)),
+                    clock: .continuous)
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.1, 0.503, 0.9, 0.9966,
+                                           duration: 0.63)) {
+                    offset = 0
+                }
             }
     }
 }

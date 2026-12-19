@@ -1,4 +1,5 @@
 import CoreLocation
+import Observation
 import SwiftUI
 import UIKit
 
@@ -42,22 +43,46 @@ private enum AppSheet: Identifiable {
     var id: Int { hashValue }
 }
 
+// Shared Pivot activation, observed by the hosted pages.
+// Delivering page/activation through an observable object means
+// a page change never rebuilds the hosting controllers'
+// rootViews mid-swipe; rebuilding them reset every SlideIn
+// state and left a ghost duplicate of each line on device.
+// Fractional Pivot progress, written by the scroll delegate on
+// every scroll frame (60-120Hz). It lives in its own observable
+// read ONLY by PivotTitles: as a @State on ContentView it
+// re-evaluated the whole root body (all three AnyView pages,
+// app bar, titles) on every frame of a swipe, competing with
+// the SlideIn transform animations and dropping frames.
+@Observable
+@MainActor
+final class PivotProgress {
+    var value: CGFloat = 0
+}
+
+@Observable
+@MainActor
+final class PivotActivation {
+    var page: Int = PivotPage.rightNow.rawValue
+    var activation: Int = 0
+    var direction: CGFloat = 1
+
+    func trigger(for item: PivotPage) -> Int {
+        page == item.rawValue ? activation : -1
+    }
+}
+
 struct ContentView: View {
     @State private var locationManager = LocationManager()
     @State private var viewModel = WeatherViewModel()
     @State private var settings = AppSettings()
     @State private var sheet: AppSheet?
     @State private var page: Int = PivotPage.rightNow.rawValue
-    @State private var progress: CGFloat = 0
+    @State private var progress = PivotProgress()
     @State private var barExpanded = true
     @State private var currentPlace: WeatherPlace?
     @State private var placeIsFallback = false
-    /// Increments every time the selected Pivot page changes; the
-    /// newly selected page replays its slide-in fly-in.
-    @State private var activation = 0
-    /// SlideInEffect direction: +1 from right (forward),
-    /// -1 from left (official fromRight sign).
-    @State private var slideDirection: CGFloat = 1
+    @State private var pivotActivation = PivotActivation()
 
     init(viewModel: WeatherViewModel? = nil) {
         if let viewModel {
@@ -90,18 +115,20 @@ struct ContentView: View {
                         pages: [
                             AnyView(RightNowPage(snapshot: snapshot, settings: settings,
                                                  error: viewModel.errorMessage,
-                                                 trigger: trigger(for: .rightNow), direction: slideDirection)),
+                                                 pivot: pivotActivation)),
                             AnyView(Next12HoursPage(snapshot: snapshot, settings: settings,
-                                                    trigger: trigger(for: .next12Hours), direction: slideDirection)),
+                                                    pivot: pivotActivation)),
                             AnyView(Next7DaysPage(snapshot: snapshot, settings: settings,
-                                                  trigger: trigger(for: .next7Days), direction: slideDirection))
+                                                  pivot: pivotActivation))
                         ],
                         token: pagerToken(snapshot: snapshot),
-                        progress: $progress,
+                        progress: progress,
                         page: $page
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+                    // No .clipped(): the scroll view already has
+                    // clipsToBounds; a SwiftUI mask over the full
+                    // pager forces an offscreen pass per frame.
                 } else {
                     loadingOrEmptyView
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -173,8 +200,9 @@ struct ContentView: View {
             // fromRight rule. Bar mode is a discrete VisualState
             // in WP, no official duration exists, so no invented
             // animation is applied.
-            slideDirection = newPage >= oldPage ? 1 : -1
-            activation += 1
+            pivotActivation.direction = newPage >= oldPage ? 1 : -1
+            pivotActivation.page = newPage
+            pivotActivation.activation += 1
             barExpanded = newPage == PivotPage.rightNow.rawValue
         }
     }
@@ -183,10 +211,6 @@ struct ContentView: View {
         let name = currentPlace?.nameLong ?? viewModel.weather?.cityName
         guard let name, !name.isEmpty else { return MetroStrings.noLocation }
         return name.uppercased()
-    }
-
-    private func trigger(for item: PivotPage) -> Int {
-        page == item.rawValue ? activation : -1
     }
 
     private func select(_ place: WeatherPlace) {
@@ -199,7 +223,7 @@ struct ContentView: View {
     }
 
     private func pagerToken(snapshot: WeatherSnapshot) -> String {
-        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)|\(page)|\(activation)"
+        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)"
     }
 
     // BuildApplicationBar: favorites, search, refresh buttons;
@@ -291,7 +315,9 @@ struct ContentView: View {
 // MARK: - Pivot titles (fly with fractional progress)
 
 private struct PivotTitles: View {
-    let progress: CGFloat
+    // Read inside this body only, so per-frame progress writes
+    // invalidate just the title row, never the root view.
+    let progress: PivotProgress
     let onTap: (PivotPage) -> Void
 
     private static let spacing: CGFloat = 20 // header padding 24px scaled
@@ -315,7 +341,7 @@ private struct PivotTitles: View {
     // Same progress that drives the pager: title i is at leading
     // margin exactly when progress == i.
     private var offsetX: CGFloat {
-        let clamped = min(max(progress, 0), CGFloat(PivotPage.allCases.count - 1))
+        let clamped = min(max(progress.value, 0), CGFloat(PivotPage.allCases.count - 1))
         let lower = Int(clamped.rounded(.down))
         let upper = min(lower + 1, Self.titleStarts.count - 1)
         let fraction = clamped - CGFloat(lower)
@@ -325,7 +351,7 @@ private struct PivotTitles: View {
     }
 
     private func opacity(for item: PivotPage) -> Double {
-        let distance = min(1, abs(progress - CGFloat(item.rawValue)))
+        let distance = min(1, abs(progress.value - CGFloat(item.rawValue)))
         return 1 - 0.40 * Double(distance) // deselected brush 60% white
     }
 
@@ -343,7 +369,11 @@ private struct PivotTitles: View {
                             .font(.system(size: Metro.fontPivotHeader, weight: .light))
                             .lineLimit(1)
                             .fixedSize()
-                            .foregroundStyle(.white.opacity(opacity(for: item)))
+                            .foregroundStyle(.white)
+                            // Compositing alpha, not text colour:
+                            // foregroundStyle opacity re-rasterises
+                            // the 54pt glyphs every scroll frame.
+                            .opacity(opacity(for: item))
                     }
                     .buttonStyle(.plain)
                 }
@@ -382,7 +412,7 @@ private final class PagingScrollView: UIScrollView {
 private struct PivotPager: UIViewRepresentable {
     let pages: [AnyView]
     let token: String
-    @Binding var progress: CGFloat
+    let progress: PivotProgress
     @Binding var page: Int
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -515,8 +545,8 @@ private struct PivotPager: UIViewRepresentable {
             guard width > 0 else { return }
             let raw = scrollView.contentOffset.x / width
             let clamped = min(max(raw, 0), CGFloat(hosts.count - 1))
-            if abs(parent.progress - clamped) > 0.0005 {
-                parent.progress = clamped
+            if abs(parent.progress.value - clamped) > 0.0005 {
+                parent.progress.value = clamped
             }
             // Selection follows the nearest page while swiping, so
             // the entering page starts its fly-in as it arrives
@@ -550,8 +580,8 @@ private struct PivotPager: UIViewRepresentable {
                 parent.page = clamped
             }
             let exact = CGFloat(clamped)
-            if abs(parent.progress - exact) > 0.0005 {
-                parent.progress = exact
+            if abs(parent.progress.value - exact) > 0.0005 {
+                parent.progress.value = exact
             }
         }
     }
@@ -562,19 +592,18 @@ private struct PivotPager: UIViewRepresentable {
 private struct PageShell<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
-        ZStack {
-            Metro.background
-            ScrollView(showsIndicators: false) {
-                content
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Metro.margin) // PivotItem 12 + content 12 scaled
-                    .padding(.top, 8)
-                    .padding(.bottom, 32)
-            }
+        // No background layer and no .clipped() mask here: the
+        // hosting view is already opaque black with
+        // clipsToBounds, so a full-screen colour layer plus a
+        // mask per page was pure overdraw during swipes.
+        ScrollView(showsIndicators: false) {
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Metro.margin) // PivotItem 12 + content 12 scaled
+                .padding(.top, 8)
+                .padding(.bottom, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Metro.background)
-        .clipped()
     }
 }
 
@@ -584,8 +613,9 @@ private struct RightNowPage: View {
     let snapshot: WeatherSnapshot
     let settings: AppSettings
     let error: String?
-    var trigger: Int = 0
-    var direction: CGFloat = 1
+    var pivot: PivotActivation
+    private var trigger: Int { pivot.trigger(for: .rightNow) }
+    private var direction: CGFloat { pivot.direction }
 
     var body: some View {
         PageShell {
@@ -663,12 +693,17 @@ private struct RightNowPage: View {
 private struct Next12HoursPage: View {
     let snapshot: WeatherSnapshot
     let settings: AppSettings
-    var trigger: Int = 0
-    var direction: CGFloat = 1
+    var pivot: PivotActivation
+    private var trigger: Int { pivot.trigger(for: .next12Hours) }
+    private var direction: CGFloat { pivot.direction }
 
     var body: some View {
         PageShell {
-            VStack(alignment: .leading, spacing: 0) {
+            // Lazy: only on-screen rows are built and fly in,
+            // like the official WP ListBox virtualisation.
+            // Eager VStack ran 12 rows x 8 SlideIn animations
+            // at once, most of them below the fold.
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(snapshot.hourlyForecast.prefix(12))) { item in
                     ForecastRow(
                         badge: badge(for: item.id),
@@ -694,12 +729,18 @@ private struct Next12HoursPage: View {
         }
     }
 
-    // Hourly badge: "ddd t" uppercased
-    private func badge(for date: Date) -> String {
+    // Hourly badge: "ddd t" uppercased. Cached: allocating a
+    // DateFormatter per row on every body evaluation landed
+    // exactly at fly-in start and hitched the first frames.
+    private static let badgeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US")
         formatter.dateFormat = "EEE h:mm a"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func badge(for date: Date) -> String {
+        Self.badgeFormatter.string(from: date)
     }
 }
 
@@ -707,12 +748,13 @@ private struct Next12HoursPage: View {
 private struct Next7DaysPage: View {
     let snapshot: WeatherSnapshot
     let settings: AppSettings
-    var trigger: Int = 0
-    var direction: CGFloat = 1
+    var pivot: PivotActivation
+    private var trigger: Int { pivot.trigger(for: .next7Days) }
+    private var direction: CGFloat { pivot.direction }
 
     var body: some View {
         PageShell {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(snapshot.dailyForecast.prefix(7))) { item in
                     ForecastRow(
                         badge: badge(for: item.id),
@@ -745,12 +787,17 @@ private struct Next7DaysPage: View {
         return "\(high)/\(low)"
     }
 
-    // Daily badge "ddd M/dd" uppercased
-    private func badge(for date: Date) -> String {
+    // Daily badge "ddd M/dd" uppercased (cached formatter,
+    // same reason as the hourly page).
+    private static let badgeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US")
         formatter.dateFormat = "EEE M/dd"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func badge(for date: Date) -> String {
+        Self.badgeFormatter.string(from: date)
     }
 }
 

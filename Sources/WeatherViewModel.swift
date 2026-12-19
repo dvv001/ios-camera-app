@@ -1,7 +1,6 @@
 import CoreLocation
 import Foundation
 import Observation
-import WeatherKit
 
 @Observable
 @MainActor
@@ -9,7 +8,6 @@ final class WeatherViewModel {
     var weather: WeatherSnapshot?
     var isLoading = false
     var errorMessage: String?
-    var usingMockData = false
     var selectedLocation: CLLocation?
     var selectedCityName = "当前位置"
 
@@ -26,9 +24,7 @@ final class WeatherViewModel {
         do {
             let result = try await Self.fetchOpenMeteo(for: location)
             self.weather = Self.mapToSnapshot(result, cityName: selectedCityName)
-            self.usingMockData = false
         } catch {
-            // No mock fallback in production: mock data is preview-only.
             self.errorMessage = "天气请求失败：\(error.localizedDescription)"
         }
 
@@ -45,99 +41,7 @@ final class WeatherViewModel {
         }
     }
 
-    func loadMockData(cityName: String = "旧金山") {
-        let now = Date()
-        let calendar = Calendar.current
-        let hourFormatter = DateFormatter()
-        hourFormatter.dateFormat = "HH时"
-
-        let weekdayFormatter = DateFormatter()
-        weekdayFormatter.locale = Locale(identifier: "zh_CN")
-        weekdayFormatter.dateFormat = "EEE"
-
-        let hourlySymbols = [
-            "sun.max.fill", "sun.max.fill", "cloud.sun.fill", "cloud.sun.fill",
-            "cloud.fill", "cloud.drizzle.fill", "cloud.rain.fill", "cloud.sun.fill"
-        ]
-
-        let hourly: [HourlyWeatherItem] = (0..<24).map { offset in
-            let date = calendar.date(byAdding: .hour, value: offset, to: now) ?? now
-            let temp = 18.0 + sin(Double(offset) / 4.0) * 5.0
-            let symbol = hourlySymbols[offset % hourlySymbols.count]
-            let rain = (offset % 7 == 5 || offset % 7 == 6) ? 0.35 : 0.05
-            return HourlyWeatherItem(
-                id: date,
-                hourLabel: offset == 0 ? "现在" : hourFormatter.string(from: date),
-                symbolName: symbol,
-                temperature: temp,
-                precipitationChance: rain,
-                humidity: 0.56,
-                windSpeedKmh: 14
-            )
-        }
-
-        let dailyRanges: [(Double, Double, String, Double)] = [
-            (13, 22, "sun.max.fill", 0.05),
-            (12, 21, "cloud.sun.fill", 0.10),
-            (11, 18, "cloud.rain.fill", 0.65),
-            (10, 17, "cloud.drizzle.fill", 0.40),
-            (12, 20, "cloud.sun.fill", 0.10),
-            (14, 24, "sun.max.fill", 0.00),
-            (15, 25, "sun.max.fill", 0.00),
-            (13, 22, "cloud.sun.fill", 0.15),
-            (11, 19, "cloud.fill", 0.25),
-            (12, 21, "sun.max.fill", 0.05)
-        ]
-
-        let daily: [DailyWeatherItem] = dailyRanges.enumerated().map { index, item in
-            let date = calendar.date(byAdding: .day, value: index, to: now) ?? now
-            return DailyWeatherItem(
-                id: date,
-                dayLabel: index == 0 ? "今天" : weekdayFormatter.string(from: date),
-                symbolName: item.2,
-                lowTemperature: item.0,
-                highTemperature: item.1,
-                precipitationChance: item.3,
-                averageHumidity: 0.56,
-                maxWindSpeedKmh: 20,
-                isToday: index == 0
-            )
-        }
-
-        weather = WeatherSnapshot(
-            cityName: cityName,
-            condition: .clear,
-            conditionDescription: "晴朗",
-            symbolName: "sun.max.fill",
-            isDaylight: true,
-            temperature: 20,
-            feelsLike: 19,
-            highTemperature: 22,
-            lowTemperature: 13,
-            humidity: 0.56,
-            uvIndex: 6,
-            uvCategory: "较高",
-            windSpeedKmh: 14,
-            windDirection: "西北偏西",
-            visibilityKm: 16.0,
-            pressureHpa: 1016,
-            pressureTrend: "气压平稳",
-            sunrise: calendar.date(bySettingHour: 7, minute: 12, second: 0, of: now),
-            sunset: calendar.date(bySettingHour: 17, minute: 48, second: 0, of: now),
-            hourlyForecast: hourly,
-            dailyForecast: daily,
-            updatedAt: now
-        )
-        usingMockData = true
-    }
-
-    static var preview: WeatherViewModel {
-        let vm = WeatherViewModel()
-        vm.loadMockData(cityName: "上海")
-        return vm
-    }
-
-    // MARK: - Open-Meteo (free, no API key; replaces WeatherKit request)
+    // MARK: - Open-Meteo (free, no API key)
 
     private struct OpenMeteoResponse: Decodable {
         struct Current: Decodable {
@@ -251,27 +155,27 @@ final class WeatherViewModel {
 
     // MARK: - Mapping Helpers
 
-    private static func condition(forWMOCode code: Int) -> (WeatherCondition, String) {
+    private static func conditionDescription(forWMOCode code: Int) -> String {
         switch code {
-        case 0: return (.clear, "晴朗")
-        case 1: return (.mostlyClear, "晴间多云")
-        case 2: return (.partlyCloudy, "多云")
-        case 3: return (.cloudy, "阴")
-        case 45, 48: return (.foggy, "雾")
-        case 51, 53, 55: return (.drizzle, "毛毛雨")
-        case 56, 57: return (.freezingDrizzle, "冻毛毛雨")
-        case 61, 63: return (.rain, "雨")
-        case 65: return (.heavyRain, "大雨")
-        case 66, 67: return (.freezingRain, "冻雨")
-        case 71, 73: return (.snow, "雪")
-        case 75: return (.heavySnow, "大雪")
-        case 77: return (.flurries, "雪粒")
-        case 80, 81: return (.rain, "阵雨")
-        case 82: return (.heavyRain, "暴雨")
-        case 85, 86: return (.snow, "阵雪")
-        case 95: return (.thunderstorms, "雷阵雨")
-        case 96, 99: return (.thunderstorms, "雷阵雨伴冰雹")
-        default: return (.cloudy, "多云")
+        case 0: return "晴朗"
+        case 1: return "晴间多云"
+        case 2: return "多云"
+        case 3: return "阴"
+        case 45, 48: return "雾"
+        case 51, 53, 55: return "毛毛雨"
+        case 56, 57: return "冻毛毛雨"
+        case 61, 63: return "雨"
+        case 65: return "大雨"
+        case 66, 67: return "冻雨"
+        case 71, 73: return "雪"
+        case 75: return "大雪"
+        case 77: return "雪粒"
+        case 80, 81: return "阵雨"
+        case 82: return "暴雨"
+        case 85, 86: return "阵雪"
+        case 95: return "雷阵雨"
+        case 96, 99: return "雷阵雨伴冰雹"
+        default: return "多云"
         }
     }
 
@@ -330,7 +234,7 @@ final class WeatherViewModel {
 
         let current = response.current
         let isDaylight = current.isDay != 0
-        let (condition, conditionDescription) = condition(forWMOCode: current.weatherCode)
+        let conditionDescription = conditionDescription(forWMOCode: current.weatherCode)
         let now = Date()
 
         let hourlyDates = response.hourly.time.map { dateTimeFormatter.date(from: $0) ?? now }
@@ -353,7 +257,7 @@ final class WeatherViewModel {
         let daily: [DailyWeatherItem] = response.daily.time.indices.map { index in
             let date = dateFormatter.date(from: response.daily.time[index]) ?? now
             let isToday = calendar.isDateInToday(date)
-            return DailyWeatherItem(
+            var item = DailyWeatherItem(
                 id: date,
                 dayLabel: isToday ? "今天" : weekdayFormatter.string(from: date),
                 symbolName: symbolName(forWMOCode: response.daily.weatherCode[index], isDaylight: true),
@@ -386,7 +290,6 @@ final class WeatherViewModel {
 
         var snapshot = WeatherSnapshot(
             cityName: cityName,
-            condition: condition,
             conditionDescription: conditionDescription,
             symbolName: symbolName(forWMOCode: current.weatherCode, isDaylight: isDaylight),
             isDaylight: isDaylight,

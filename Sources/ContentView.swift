@@ -82,7 +82,6 @@ struct ContentView: View {
                     PivotPager(
                         pages: [
                             AnyView(RightNowPage(snapshot: snapshot, settings: settings,
-                                                 usingMockData: viewModel.usingMockData,
                                                  error: viewModel.errorMessage)),
                             AnyView(Next12HoursPage(snapshot: snapshot, settings: settings)),
                             AnyView(Next7DaysPage(snapshot: snapshot, settings: settings))
@@ -172,7 +171,7 @@ struct ContentView: View {
     }
 
     private func pagerToken(snapshot: WeatherSnapshot) -> String {
-        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.usingMockData)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)"
+        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)"
     }
 
     // BuildApplicationBar: favorites, search, refresh buttons;
@@ -536,17 +535,11 @@ private struct PageShell<Content: View>: View {
 private struct RightNowPage: View {
     let snapshot: WeatherSnapshot
     let settings: HaruSettings
-    let usingMockData: Bool
     let error: String?
 
     var body: some View {
         PageShell {
             VStack(alignment: .leading, spacing: 20) { // 24px rows scaled
-                if usingMockData {
-                    Text("当前为模拟预览数据")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Metro.accent)
-                }
                 if let error {
                     Text(error)
                         .font(.caption)
@@ -704,5 +697,5 @@ private struct Next7DaysPage: View {
 }
 
 #Preview {
-    ContentView(viewModel: .preview)
+    ContentView()
 }

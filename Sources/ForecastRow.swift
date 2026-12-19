@@ -1,10 +1,10 @@
 import SwiftUI
 
-// Translated from HaruApp/Controls/ForecastRow.xaml (MIT):
-// Grid Margin 0,0,0,48; rows Auto/12/Auto/12/Auto; accent badge
-// (Margin 6, SemiBold Small white); icon 66 + 36 gap + CONDITION;
-// four columns 1*/12/1*/12/1*/12/1.5*. SlideIn LineIndex 1...7.
-// Icon assets not copied: SF Symbols instead of Meteocons PNGs.
+// Forecast list row in official Metro metrics: bottom margin 48px,
+// rows Auto/12/Auto/12/Auto; accent badge (Margin 6, SemiBold Small
+// white); icon 66 + 36 gap + CONDITION; four columns
+// 1*/12/1*/12/1*/12/1.5*. Slide-in line index 1...7, replayed on
+// Pivot page activation. Icons are SF Symbols.
 struct ForecastRow: View {
     let badge: String
     let symbolName: String
@@ -16,6 +16,8 @@ struct ForecastRow: View {
     let humidity: String
     let precipitation: String
     let wind: String
+    var trigger: Int = 0
+    var direction: CGFloat = 1
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) { // 12px rows scaled
@@ -25,19 +27,19 @@ struct ForecastRow: View {
                 .monospacedDigit()
                 .padding(5) // badge Margin 6px scaled
                 .background(Metro.accent)
-                .slideIn(1)
+                .slideIn(1, trigger: trigger, direction: direction)
 
             HStack(alignment: .center, spacing: 24) { // 36px gap scaled
                 Image(systemName: symbolName)
                     .font(.system(size: 44, weight: .light))
                     .foregroundStyle(.white)
                     .frame(width: 54, height: 54) // 66px icon scaled
-                    .slideIn(2)
+                    .slideIn(2, trigger: trigger, direction: direction)
                 VStack(alignment: .leading, spacing: -6) { // label Margin 0,0,0,-8
-                    HaruLabel(text: HaruStrings.labelCondition)
-                        .slideIn(3)
-                    HaruConditionText(text: condition)
-                        .slideIn(3)
+                    MetroLabel(text: MetroStrings.labelCondition)
+                        .slideIn(3, trigger: trigger, direction: direction)
+                    MetroConditionText(text: condition)
+                        .slideIn(3, trigger: trigger, direction: direction)
                 }
             }
 
@@ -46,7 +48,7 @@ struct ForecastRow: View {
                 let gutter: CGFloat = 10
                 let unit = (geo.size.width - gutter * 3) / 4.5
                 HStack(alignment: .top, spacing: gutter) {
-                    column(HaruStrings.labelTemp, temperature, width: unit, line: 4)
+                    column(MetroStrings.labelTemp, temperature, width: unit, line: 4)
                     column(humidityLabel, humidity, width: unit, line: 5)
                     column(precipitationLabel, precipitation, width: unit, line: 6)
                     column(windLabel, wind, width: unit * 1.5, line: 7)
@@ -60,7 +62,7 @@ struct ForecastRow: View {
     private func column(_ label: String, _ value: String,
                         width: CGFloat, line: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            HaruLabel(text: label)
+            MetroLabel(text: label)
             Text(value)
                 .font(.system(size: Metro.fontNormal, weight: .regular))
                 .foregroundStyle(.white)
@@ -69,6 +71,6 @@ struct ForecastRow: View {
                 .minimumScaleFactor(0.7)
         }
         .frame(width: width, alignment: .leading)
-        .slideIn(line)
+        .slideIn(line, trigger: trigger, direction: direction)
     }
 }

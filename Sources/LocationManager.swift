@@ -7,6 +7,17 @@ import Observation
 final class LocationManager: NSObject, CLLocationManagerDelegate {
     var location: CLLocation?
     var cityName: String?
+    var countryCode: String?
+
+    // A place is only usable once reverse geocoding has resolved a
+    // real city name; coordinates alone must never be labelled with
+    // a placeholder.
+    var resolvedPlace: WeatherPlace? {
+        guard let location, let cityName, !cityName.isEmpty else { return nil }
+        return WeatherPlace(name: cityName, countryCode: countryCode,
+                            latitude: location.coordinate.latitude,
+                            longitude: location.coordinate.longitude)
+    }
     var authorizationStatus: CLAuthorizationStatus
     var errorMessage: String?
     var isLocating = false
@@ -44,7 +55,8 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         guard !trimmed.isEmpty else {
             throw LocationError.emptyQuery
         }
-        let placemarks = try await geocoder.geocodeAddressString(trimmed)
+        let placemarks = try await geocoder.geocodeAddressString(
+            trimmed, in: nil, preferredLocale: Locale(identifier: "en_US"))
         guard let placemark = placemarks.first, let target = placemark.location else {
             throw LocationError.cityNotFound
         }
@@ -55,20 +67,31 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         return (target, name)
     }
 
-    private func reverseGeocode(_ location: CLLocation) {
+    private func reverseGeocode(_ location: CLLocation, retry: Bool = true) {
         Task {
             do {
-                let placemarks = try await geocoder.reverseGeocodeLocation(location)
-                if let placemark = placemarks.first {
-                    cityName = placemark.locality
-                        ?? placemark.subAdministrativeArea
-                        ?? placemark.administrativeArea
-                        ?? "当前位置"
+                // English locale so the Pivot title reads
+                // "SHENZHEN, CN" like the official Metro design,
+                // not a localized placeholder.
+                let placemarks = try await geocoder.reverseGeocodeLocation(
+                    location, preferredLocale: Locale(identifier: "en_US"))
+                if let placemark = placemarks.first,
+                   let city = placemark.locality
+                       ?? placemark.subAdministrativeArea
+                       ?? placemark.administrativeArea {
+                    cityName = city
+                    countryCode = placemark.isoCountryCode
+                    return
                 }
+                throw LocationError.cityNotFound
             } catch {
-                if cityName == nil {
-                    cityName = "当前位置"
+                if retry {
+                    try? await Task.sleep(for: .seconds(2))
+                    reverseGeocode(location, retry: false)
                 }
+                // On failure cityName stays nil: the caller falls
+                // back to the default city instead of showing a
+                // placeholder name.
             }
         }
     }
@@ -94,6 +117,11 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             self.isLocating = false
             self.errorMessage = nil
+            // Clear any stale name first: the new coordinates must
+            // not inherit the previous city's label while reverse
+            // geocoding is still in flight.
+            self.cityName = nil
+            self.countryCode = nil
             self.location = latest
             self.reverseGeocode(latest)
         }
@@ -103,7 +131,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             self.isLocating = false
             if let clError = error as? CLError, clError.code == .locationUnknown {
-                self.errorMessage = "暂时无法获取当前位置，请稍后重试。"
+                self.errorMessage = "暂时无法获取定位，请稍后重试。"
             } else {
                 self.errorMessage = "定位失败：\(error.localizedDescription)"
             }

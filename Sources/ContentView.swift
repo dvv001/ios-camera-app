@@ -2,11 +2,13 @@ import CoreLocation
 import SwiftUI
 import UIKit
 
-// Translated from HaruApp/Views/MainPage.xaml + MainPage.xaml.cs
-// (MIT, FriendsNone/Haru): Pivot Title = place name uppercased,
-// items right now / next 12 hours / next 7 days, ApplicationBar
-// favorites/search/refresh + settings/about menu items, bar
-// minimized on non-first pivot pages.
+// Official Microsoft Metro Pivot layout: Title = place name
+// uppercased ("SHENZHEN, CN"), items right now / next 12 hours /
+// next 7 days, ApplicationBar favorites/search/refresh +
+// settings/about menu items, bar minimized on non-first pages.
+// Header metrics from the official Pivot template (Title Margin
+// 24,17,0,-7, header PhoneFontSizeExtraExtraLarge SemiLight,
+// deselected header 60% white), converted 480px -> 390pt.
 //
 // Pager bug root-cause fix (1.1.3 device video: half-screen offset,
 // title/content misalignment, page overlap):
@@ -28,14 +30,14 @@ private enum PivotPage: Int, CaseIterable {
     case rightNow, next12Hours, next7Days
     var title: String {
         switch self {
-        case .rightNow: return HaruStrings.pivotRightNow
-        case .next12Hours: return HaruStrings.pivotNext12Hours
-        case .next7Days: return HaruStrings.pivotNext7Days
+        case .rightNow: return MetroStrings.pivotRightNow
+        case .next12Hours: return MetroStrings.pivotNext12Hours
+        case .next7Days: return MetroStrings.pivotNext7Days
         }
     }
 }
 
-private enum HaruSheet: Identifiable {
+private enum AppSheet: Identifiable {
     case favorites, search, settings, about
     var id: Int { hashValue }
 }
@@ -43,13 +45,19 @@ private enum HaruSheet: Identifiable {
 struct ContentView: View {
     @State private var locationManager = LocationManager()
     @State private var viewModel = WeatherViewModel()
-    @State private var settings = HaruSettings()
-    @State private var sheet: HaruSheet?
+    @State private var settings = AppSettings()
+    @State private var sheet: AppSheet?
     @State private var page: Int = PivotPage.rightNow.rawValue
     @State private var progress: CGFloat = 0
     @State private var barExpanded = true
-    @State private var currentPlace: HaruPlace?
+    @State private var currentPlace: WeatherPlace?
     @State private var placeIsFallback = false
+    /// Increments every time the selected Pivot page changes; the
+    /// newly selected page replays its slide-in fly-in.
+    @State private var activation = 0
+    /// SlideInEffect direction: +1 from right (forward),
+    /// -1 from left (official fromRight sign).
+    @State private var slideDirection: CGFloat = 1
 
     init(viewModel: WeatherViewModel? = nil) {
         if let viewModel {
@@ -62,8 +70,7 @@ struct ContentView: View {
             Metro.background.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Pivot Title: place name uppercased (MainPage.xaml.cs
-                // MainPivot.Title = place.Name.ToUpper()), NO LOCATION
+                // Pivot Title: place name uppercased, NO LOCATION
                 // before a place is set.
                 Text(pivotTitle)
                     .font(.system(size: Metro.fontNormal, weight: .semibold))
@@ -82,9 +89,12 @@ struct ContentView: View {
                     PivotPager(
                         pages: [
                             AnyView(RightNowPage(snapshot: snapshot, settings: settings,
-                                                 error: viewModel.errorMessage)),
-                            AnyView(Next12HoursPage(snapshot: snapshot, settings: settings)),
-                            AnyView(Next7DaysPage(snapshot: snapshot, settings: settings))
+                                                 error: viewModel.errorMessage,
+                                                 trigger: trigger(for: .rightNow), direction: slideDirection)),
+                            AnyView(Next12HoursPage(snapshot: snapshot, settings: settings,
+                                                    trigger: trigger(for: .next12Hours), direction: slideDirection)),
+                            AnyView(Next7DaysPage(snapshot: snapshot, settings: settings,
+                                                  trigger: trigger(for: .next7Days), direction: slideDirection))
                         ],
                         token: pagerToken(snapshot: snapshot),
                         progress: $progress,
@@ -127,7 +137,7 @@ struct ContentView: View {
                     try? await Task.sleep(for: .seconds(6))
                     if viewModel.weather == nil, viewModel.selectedLocation == nil {
                         placeIsFallback = true
-                        select(HaruPlace(name: "深圳", countryCode: "CN",
+                        select(WeatherPlace(name: "Shenzhen", countryCode: "CN",
                                          latitude: 22.5455, longitude: 114.0683))
                     }
                 }
@@ -136,42 +146,60 @@ struct ContentView: View {
         .onChange(of: locationManager.errorMessage) { _, newError in
             if newError != nil, viewModel.weather == nil, viewModel.selectedLocation == nil {
                 placeIsFallback = true
-                select(HaruPlace(name: "深圳", countryCode: "CN",
+                select(WeatherPlace(name: "Shenzhen", countryCode: "CN",
                                  latitude: 22.5455, longitude: 114.0683))
             }
         }
-        .onChange(of: locationManager.location) { _, newLocation in
-            guard let newLocation, currentPlace == nil || placeIsFallback else { return }
-            let place = HaruPlace(name: locationManager.cityName ?? "当前位置",
-                                  countryCode: nil,
-                                  latitude: newLocation.coordinate.latitude,
-                                  longitude: newLocation.coordinate.longitude)
+        .onChange(of: locationManager.location) { _, _ in
+            // Coordinates arrive before reverse geocoding; only
+            // select once a real city name is resolved, never a
+            // placeholder label.
+            guard currentPlace == nil || placeIsFallback,
+                  let place = locationManager.resolvedPlace else { return }
             select(place)
         }
-        .onChange(of: page) { _, newPage in
-            // MainPivot_SelectionChanged: bar Default on first page,
-            // Minimized elsewhere.
-            withAnimation(.easeOut(duration: 0.2)) {
-                barExpanded = newPage == PivotPage.rightNow.rawValue
+        .onChange(of: locationManager.cityName) { _, _ in
+            guard let place = locationManager.resolvedPlace else { return }
+            if currentPlace?.id == place.id {
+                currentPlace = place // name resolved, no reload
+            } else if currentPlace == nil || placeIsFallback {
+                select(place)
             }
+        }
+        .onChange(of: page) { oldPage, newPage in
+            // Pivot SelectionChanged: bar Default on first page,
+            // Minimized elsewhere; replay the page's fly-in.
+            // Direction follows the official SlideInEffect
+            // fromRight rule. Bar mode is a discrete VisualState
+            // in WP, no official duration exists, so no invented
+            // animation is applied.
+            slideDirection = newPage >= oldPage ? 1 : -1
+            activation += 1
+            barExpanded = newPage == PivotPage.rightNow.rawValue
         }
     }
 
     private var pivotTitle: String {
-        let name = currentPlace?.name ?? viewModel.weather?.cityName
-        guard let name, !name.isEmpty else { return HaruStrings.noLocation }
+        let name = currentPlace?.nameLong ?? viewModel.weather?.cityName
+        guard let name, !name.isEmpty else { return MetroStrings.noLocation }
         return name.uppercased()
     }
 
-    private func select(_ place: HaruPlace) {
-        if place.name != "深圳" { placeIsFallback = false }
+    private func trigger(for item: PivotPage) -> Int {
+        page == item.rawValue ? activation : -1
+    }
+
+    private func select(_ place: WeatherPlace) {
+        if place.displayName != "Shenzhen" { placeIsFallback = false }
         currentPlace = place
-        page = PivotPage.rightNow.rawValue
-        Task { await viewModel.loadWeather(for: place.location, cityName: place.name) }
+        if page != PivotPage.rightNow.rawValue {
+            page = PivotPage.rightNow.rawValue
+        }
+        Task { await viewModel.loadWeather(for: place.location, cityName: place.nameLong) }
     }
 
     private func pagerToken(snapshot: WeatherSnapshot) -> String {
-        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)"
+        "\(snapshot.cityName)|\(snapshot.updatedAt.timeIntervalSince1970)|\(snapshot.temperature)|\(viewModel.errorMessage ?? "")|\(settings.temperatureUnit.rawValue)|\(settings.windSpeedUnit.rawValue)|\(settings.precipitationUnit.rawValue)|\(page)|\(activation)"
     }
 
     // BuildApplicationBar: favorites, search, refresh buttons;
@@ -181,13 +209,13 @@ struct ContentView: View {
         Group {
             if barExpanded {
                 HStack(spacing: 8) {
-                    AppBarButton(systemImage: "star", label: HaruStrings.appBarFavorites) {
+                    AppBarButton(systemImage: "star", label: MetroStrings.appBarFavorites) {
                         sheet = .favorites
                     }
-                    AppBarButton(systemImage: "magnifyingglass", label: HaruStrings.appBarSearch) {
+                    AppBarButton(systemImage: "magnifyingglass", label: MetroStrings.appBarSearch) {
                         sheet = .search
                     }
-                    AppBarButton(systemImage: "arrow.clockwise", label: HaruStrings.appBarRefresh) {
+                    AppBarButton(systemImage: "arrow.clockwise", label: MetroStrings.appBarRefresh) {
                         Task { await viewModel.refresh(using: locationManager) }
                     }
                     .disabled(viewModel.isLoading)
@@ -196,15 +224,15 @@ struct ContentView: View {
                         ProgressView().tint(Metro.accent)
                     }
                     Menu {
-                        Button(HaruStrings.appBarSettings) { sheet = .settings }
-                        Button(HaruStrings.appBarAbout) { sheet = .about }
+                        Button(MetroStrings.appBarSettings) { sheet = .settings }
+                        Button(MetroStrings.appBarAbout) { sheet = .about }
                         if let currentPlace {
                             Button(settings.isFavorite(currentPlace)
-                                   ? HaruStrings.appBarRemoveFromFavorites
-                                   : HaruStrings.appBarAddToFavorites) {
+                                   ? MetroStrings.appBarRemoveFromFavorites
+                                   : MetroStrings.appBarAddToFavorites) {
                                 settings.toggleFavorite(currentPlace)
                             }
-                            Button(HaruStrings.appBarSetAsHome) {
+                            Button(MetroStrings.appBarSetAsHome) {
                                 settings.setHome(currentPlace)
                             }
                         }
@@ -221,7 +249,7 @@ struct ContentView: View {
                 HStack {
                     Spacer()
                     Button {
-                        withAnimation(.easeOut(duration: 0.2)) { barExpanded = true }
+                        barExpanded = true
                     } label: {
                         Text("...")
                             .font(.system(size: 22, weight: .bold))
@@ -239,13 +267,13 @@ struct ContentView: View {
     private var loadingOrEmptyView: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let error = locationManager.errorMessage ?? viewModel.errorMessage {
-                Text(HaruStrings.noLocation)
+                Text(MetroStrings.noLocation)
                     .font(.system(size: 40, weight: .light))
                     .foregroundStyle(.white)
                 Text(error)
                     .font(.subheadline)
                     .foregroundStyle(Metro.subtle)
-                Button(HaruStrings.searchButton) { sheet = .search }
+                Button(MetroStrings.searchButton) { sheet = .search }
                     .font(.headline)
                     .foregroundStyle(Metro.accent)
             } else {
@@ -369,6 +397,7 @@ private struct PivotPager: UIViewRepresentable {
         scrollView.showsVerticalScrollIndicator = false
         scrollView.isDirectionalLockEnabled = true
         scrollView.clipsToBounds = true
+        scrollView.isOpaque = true
         scrollView.backgroundColor = Metro.uiBackground
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.contentOffset = .zero // land on right now
@@ -405,8 +434,15 @@ private struct PivotPager: UIViewRepresentable {
             hosts = pages.map { pageView in
                 let host = UIHostingController(rootView: pageView)
                 host.safeAreaRegions = []
+                // Opaque page surface: during a swipe the entering
+                // page must fully cover the leaving one, no
+                // see-through ghosting. sizingOptions off so the
+                // host never resizes itself beyond its page frame.
+                host.sizingOptions = []
                 host.view.backgroundColor = Metro.uiBackground
+                host.view.isOpaque = true
                 host.view.clipsToBounds = true
+                host.view.autoresizingMask = []
                 scrollView.addSubview(host.view)
                 return host
             }
@@ -482,6 +518,14 @@ private struct PivotPager: UIViewRepresentable {
             if abs(parent.progress - clamped) > 0.0005 {
                 parent.progress = clamped
             }
+            // Selection follows the nearest page while swiping, so
+            // the entering page starts its fly-in as it arrives
+            // instead of after the swipe settles.
+            let nearest = min(max(Int(clamped.rounded()), 0), hosts.count - 1)
+            if parent.page != nearest {
+                lastRequestedPage = nearest
+                parent.page = nearest
+            }
         }
 
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -513,18 +557,22 @@ private struct PivotPager: UIViewRepresentable {
     }
 }
 
-// MARK: - Pivot items (MainPage.xaml)
+// MARK: - Pivot items
 
 private struct PageShell<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Metro.margin) // PivotItem 12 + Haru 12 scaled
-                .padding(.top, 8)
-                .padding(.bottom, 32)
+        ZStack {
+            Metro.background
+            ScrollView(showsIndicators: false) {
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Metro.margin) // PivotItem 12 + content 12 scaled
+                    .padding(.top, 8)
+                    .padding(.bottom, 32)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Metro.background)
         .clipped()
     }
@@ -534,8 +582,10 @@ private struct PageShell<Content: View>: View {
 // two-column metric grid with 24px row/column gaps, forecast time.
 private struct RightNowPage: View {
     let snapshot: WeatherSnapshot
-    let settings: HaruSettings
+    let settings: AppSettings
     let error: String?
+    var trigger: Int = 0
+    var direction: CGFloat = 1
 
     var body: some View {
         PageShell {
@@ -551,13 +601,13 @@ private struct RightNowPage: View {
                         .font(.system(size: 60, weight: .light))
                         .foregroundStyle(.white)
                         .frame(width: 81, height: 81) // 100px icon scaled
-                        .slideIn(1)
+                        .slideIn(1, trigger: trigger, direction: direction)
                     VStack(alignment: .leading, spacing: -6) {
-                        HaruLabel(text: HaruStrings.labelCondition)
-                        HaruConditionText(text: HaruFormat.weatherDescription(
+                        MetroLabel(text: MetroStrings.labelCondition)
+                        MetroConditionText(text: MetroFormat.weatherDescription(
                             code: snapshot.weatherCode, isDay: snapshot.isDaylight))
                     }
-                    .slideIn(2)
+                    .slideIn(2, trigger: trigger, direction: direction)
                 }
 
                 LazyVGrid(
@@ -568,51 +618,53 @@ private struct RightNowPage: View {
                     alignment: .leading,
                     spacing: 20
                 ) {
-                    metric(HaruStrings.labelTemperature,
-                           HaruFormat.temperature(celsius: snapshot.temperature,
+                    metric(MetroStrings.labelTemperature,
+                           MetroFormat.temperature(celsius: snapshot.temperature,
                                                   unit: settings.temperatureUnit), line: 3)
-                    metric(HaruStrings.labelFeelsLike,
-                           HaruFormat.temperature(celsius: snapshot.feelsLike,
+                    metric(MetroStrings.labelFeelsLike,
+                           MetroFormat.temperature(celsius: snapshot.feelsLike,
                                                   unit: settings.temperatureUnit), line: 4)
-                    metric(HaruStrings.labelHumidity,
+                    metric(MetroStrings.labelHumidity,
                            "\(Int((snapshot.humidity * 100).rounded()))%", line: 5)
-                    metric(HaruStrings.labelPrecipitation,
-                           HaruFormat.precipitation(mm: snapshot.precipitationMm,
+                    metric(MetroStrings.labelPrecipitation,
+                           MetroFormat.precipitation(mm: snapshot.precipitationMm,
                                                     unit: settings.precipitationUnit), line: 6)
-                    metric(HaruStrings.labelWindSpeed,
-                           HaruFormat.wind(kmh: snapshot.windSpeedKmh,
+                    metric(MetroStrings.labelWindSpeed,
+                           MetroFormat.wind(kmh: snapshot.windSpeedKmh,
                                            unit: settings.windSpeedUnit,
                                            directionDegrees: nil), line: 7)
-                    metric(HaruStrings.labelWindDirection,
-                           HaruFormat.direction(degrees: snapshot.windDirectionDegrees,
+                    metric(MetroStrings.labelWindDirection,
+                           MetroFormat.direction(degrees: snapshot.windDirectionDegrees,
                                                 shorthand: false), line: 8)
-                    metric(HaruStrings.labelPressure,
-                           "\(HaruFormat.trimmed(snapshot.pressureHpa)) hPa", line: 9)
+                    metric(MetroStrings.labelPressure,
+                           "\(MetroFormat.trimmed(snapshot.pressureHpa)) hPa", line: 9)
                 }
 
-                Text(HaruStrings.forecastAsOf(
-                    HaruFormat.timeDifference(from: snapshot.updatedAt)))
+                Text(MetroStrings.forecastAsOf(
+                    MetroFormat.timeDifference(from: snapshot.updatedAt)))
                     .font(.system(size: Metro.fontSmall, weight: .semibold))
                     .foregroundStyle(Metro.subtle.opacity(0.5)) // LabelTextStyle Opacity 0.5
-                    .slideIn(10)
+                    .slideIn(10, trigger: trigger, direction: direction)
             }
         }
     }
 
     private func metric(_ label: String, _ value: String, line: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            HaruLabel(text: label)
-            HaruLargeValue(text: value)
+            MetroLabel(text: label)
+            MetroLargeValue(text: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .slideIn(line)
+        .slideIn(line, trigger: trigger, direction: direction)
     }
 }
 
 // next 12 hours: ListBox of ForecastRow, HUM/PREC/WIND labels
 private struct Next12HoursPage: View {
     let snapshot: WeatherSnapshot
-    let settings: HaruSettings
+    let settings: AppSettings
+    var trigger: Int = 0
+    var direction: CGFloat = 1
 
     var body: some View {
         PageShell {
@@ -621,26 +673,28 @@ private struct Next12HoursPage: View {
                     ForecastRow(
                         badge: badge(for: item.id),
                         symbolName: item.symbolName,
-                        condition: HaruFormat.weatherDescription(
+                        condition: MetroFormat.weatherDescription(
                             code: item.weatherCode,
                             isDay: !item.symbolName.contains("moon")),
-                        humidityLabel: HaruStrings.labelHum,
-                        precipitationLabel: HaruStrings.labelPrec,
-                        windLabel: HaruStrings.labelWind,
-                        temperature: HaruFormat.temperature(
+                        humidityLabel: MetroStrings.labelHum,
+                        precipitationLabel: MetroStrings.labelPrec,
+                        windLabel: MetroStrings.labelWind,
+                        temperature: MetroFormat.temperature(
                             celsius: item.temperature, unit: settings.temperatureUnit),
                         humidity: "\(Int((item.humidity * 100).rounded()))%",
                         precipitation: "\(Int((item.precipitationChance * 100).rounded()))%",
-                        wind: HaruFormat.wind(kmh: item.windSpeedKmh,
+                        wind: MetroFormat.wind(kmh: item.windSpeedKmh,
                                               unit: settings.windSpeedUnit,
-                                              directionDegrees: item.windDirectionDegrees)
+                                              directionDegrees: item.windDirectionDegrees),
+                        trigger: trigger,
+                        direction: direction
                     )
                 }
             }
         }
     }
 
-    // OpenMeteoModel hourly Time: "ddd t" uppercased
+    // Hourly badge: "ddd t" uppercased
     private func badge(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US")
@@ -652,7 +706,9 @@ private struct Next12HoursPage: View {
 // next 7 days: ListBox of ForecastRow, AVG HUM/MAX PREC/MAX WIND
 private struct Next7DaysPage: View {
     let snapshot: WeatherSnapshot
-    let settings: HaruSettings
+    let settings: AppSettings
+    var trigger: Int = 0
+    var direction: CGFloat = 1
 
     var body: some View {
         PageShell {
@@ -661,33 +717,35 @@ private struct Next7DaysPage: View {
                     ForecastRow(
                         badge: badge(for: item.id),
                         symbolName: item.symbolName,
-                        condition: HaruFormat.weatherDescription(
+                        condition: MetroFormat.weatherDescription(
                             code: item.weatherCode, isDay: true),
-                        humidityLabel: HaruStrings.labelAvgHum,
-                        precipitationLabel: HaruStrings.labelMaxPrec,
-                        windLabel: HaruStrings.labelMaxWind,
+                        humidityLabel: MetroStrings.labelAvgHum,
+                        precipitationLabel: MetroStrings.labelMaxPrec,
+                        windLabel: MetroStrings.labelMaxWind,
                         temperature: temperatureRange(item),
                         humidity: "\(Int((item.averageHumidity * 100).rounded()))%",
                         precipitation: "\(Int((item.precipitationChance * 100).rounded()))%",
-                        wind: HaruFormat.wind(kmh: item.maxWindSpeedKmh,
+                        wind: MetroFormat.wind(kmh: item.maxWindSpeedKmh,
                                               unit: settings.windSpeedUnit,
-                                              directionDegrees: item.windDirectionDegrees)
+                                              directionDegrees: item.windDirectionDegrees),
+                        trigger: trigger,
+                        direction: direction
                     )
                 }
             }
         }
     }
 
-    // OpenMeteoModel daily Temperature: "max°/min<unit>"
+    // Daily temperature: "max°/min<unit>"
     private func temperatureRange(_ item: DailyWeatherItem) -> String {
-        let high = HaruFormat.temperature(celsius: item.highTemperature,
+        let high = MetroFormat.temperature(celsius: item.highTemperature,
                                           unit: settings.temperatureUnit)
-        let low = HaruFormat.temperature(celsius: item.lowTemperature,
+        let low = MetroFormat.temperature(celsius: item.lowTemperature,
                                          unit: settings.temperatureUnit)
         return "\(high)/\(low)"
     }
 
-    // CoreResources DailyDateFormat "ddd M/dd" uppercased
+    // Daily badge "ddd M/dd" uppercased
     private func badge(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US")

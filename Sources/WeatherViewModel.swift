@@ -9,7 +9,7 @@ final class WeatherViewModel {
     var isLoading = false
     var errorMessage: String?
     var selectedLocation: CLLocation?
-    var selectedCityName = "当前位置"
+    var selectedCityName = "Shenzhen, CN"
 
 
     func loadWeather(for location: CLLocation, cityName: String? = nil) async {
@@ -35,7 +35,7 @@ final class WeatherViewModel {
         if let selectedLocation {
             await loadWeather(for: selectedLocation, cityName: selectedCityName)
         } else if let current = locationManager.location {
-            await loadWeather(for: current, cityName: locationManager.cityName ?? "当前位置")
+            await loadWeather(for: current, cityName: locationManager.resolvedPlace?.nameLong ?? selectedCityName)
         } else {
             locationManager.requestPermissionAndLocate()
         }

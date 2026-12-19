@@ -28,10 +28,8 @@ final class WeatherViewModel {
             self.weather = Self.mapToSnapshot(result, cityName: selectedCityName)
             self.usingMockData = false
         } catch {
+            // No mock fallback in production: mock data is preview-only.
             self.errorMessage = "天气请求失败：\(error.localizedDescription)"
-            if self.weather == nil {
-                loadMockData(cityName: selectedCityName)
-            }
         }
 
         isLoading = false

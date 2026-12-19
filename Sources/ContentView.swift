@@ -27,7 +27,9 @@ struct ContentView: View {
     @State private var locationManager = LocationManager()
     @State private var viewModel = WeatherViewModel()
     @State private var showingSearch = false
-    @State private var page: PivotPage = .today
+    @State private var page: PivotPage? = .today
+    @State private var progress: CGFloat = 0
+    @State private var titleWidths: [PivotPage: CGFloat] = [:]
 
     init(viewModel: WeatherViewModel? = nil) {
         if let viewModel {
@@ -44,19 +46,7 @@ struct ContentView: View {
                 pivotTitles
 
                 if let snapshot = viewModel.weather {
-                    TabView(selection: $page) {
-                        TodayPage(snapshot: snapshot,
-                                  usingMockData: viewModel.usingMockData,
-                                  error: locationManager.errorMessage ?? viewModel.errorMessage)
-                            .tag(PivotPage.today)
-                        HourlyPage(items: snapshot.hourlyForecast)
-                            .tag(PivotPage.hourly)
-                        DailyPage(snapshot: snapshot)
-                            .tag(PivotPage.daily)
-                        AboutPage(updatedAt: snapshot.updatedAt)
-                            .tag(PivotPage.about)
-                    }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    pager(snapshot: snapshot)
                 } else {
                     loadingOrEmptyView
                         .frame(maxHeight: .infinity)
@@ -74,6 +64,17 @@ struct ContentView: View {
         .task {
             if viewModel.weather == nil {
                 locationManager.requestPermissionAndLocate()
+                // Location denied / slow / failed: fall back to Shenzhen
+                // real data instead of mock data.
+                try? await Task.sleep(for: .seconds(6))
+                if viewModel.weather == nil, viewModel.selectedLocation == nil {
+                    await loadDefaultCity()
+                }
+            }
+        }
+        .onChange(of: locationManager.errorMessage) { _, newError in
+            if newError != nil, viewModel.weather == nil, viewModel.selectedLocation == nil {
+                Task { await loadDefaultCity() }
             }
         }
         .onChange(of: locationManager.location) { _, newLocation in
@@ -85,6 +86,54 @@ struct ContentView: View {
         .onChange(of: locationManager.cityName) { _, newName in
             guard let newName, !viewModel.usingMockData, viewModel.selectedLocation == locationManager.location else { return }
             viewModel.selectedCityName = newName
+        }
+    }
+
+    private func loadDefaultCity() async {
+        await viewModel.loadWeather(
+            for: CLLocation(latitude: 22.5455, longitude: 114.0683),
+            cityName: "深圳")
+    }
+
+    // Custom Pivot pager: horizontal paging scroll view whose content
+    // offset drives the title row continuously, so titles fly with the
+    // finger and settle on release. Pages are clipped by the scroll
+    // view, so neighbouring pages never overlap during transition.
+    private func pager(snapshot: WeatherSnapshot) -> some View {
+        GeometryReader { geo in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    TodayPage(snapshot: snapshot,
+                              usingMockData: viewModel.usingMockData,
+                              error: viewModel.errorMessage)
+                        .frame(width: geo.size.width)
+                        .id(PivotPage.today)
+                    HourlyPage(items: snapshot.hourlyForecast)
+                        .frame(width: geo.size.width)
+                        .id(PivotPage.hourly)
+                    DailyPage(snapshot: snapshot)
+                        .frame(width: geo.size.width)
+                        .id(PivotPage.daily)
+                    AboutPage(updatedAt: snapshot.updatedAt)
+                        .frame(width: geo.size.width)
+                        .id(PivotPage.about)
+                }
+                .scrollTargetLayout()
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: PagerOffsetKey.self,
+                            value: proxy.frame(in: .named("pivotPager")).minX)
+                    }
+                )
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $page)
+            .coordinateSpace(name: "pivotPager")
+            .onPreferenceChange(PagerOffsetKey.self) { minX in
+                let raw = geo.size.width > 0 ? -minX / geo.size.width : 0
+                progress = min(max(raw, 0), CGFloat(PivotPage.allCases.count - 1))
+            }
         }
     }
 
@@ -105,28 +154,57 @@ struct ContentView: View {
     }
 
     private var pivotTitles: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .firstTextBaseline, spacing: 22) {
-                    ForEach(PivotPage.allCases, id: \.self) { item in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.25)) { page = item }
-                        } label: {
-                            Text(item.title)
-                                .font(.system(size: 44, weight: .light))
-                                .foregroundStyle(item == page ? .white : Metro.faint)
-                        }
-                        .buttonStyle(.plain)
-                        .id(item)
-                    }
+        HStack(alignment: .firstTextBaseline, spacing: 22) {
+            ForEach(PivotPage.allCases, id: \.self) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.35)) { page = item }
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 44, weight: .light))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(.white.opacity(titleOpacity(for: item)))
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: TitleWidthKey.self,
+                                    value: [item: proxy.size.width])
+                            }
+                        )
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 6)
-            }
-            .onChange(of: page) { _, newPage in
-                withAnimation { proxy.scrollTo(newPage, anchor: .leading) }
+                .buttonStyle(.plain)
             }
         }
+        .padding(.vertical, 6)
+        .offset(x: titleOffsetX)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .onPreferenceChange(TitleWidthKey.self) { widths in
+            titleWidths = widths
+        }
+    }
+
+    private func titleOpacity(for item: PivotPage) -> Double {
+        let distance = min(1, abs(progress - CGFloat(item.rawValue)))
+        return 1 - 0.62 * Double(distance)
+    }
+
+    // Title row x offset interpolated by fractional page progress:
+    // the current title sits at the leading margin, neighbours fly
+    // in/out continuously with the drag.
+    private var titleOffsetX: CGFloat {
+        let spacing: CGFloat = 22
+        var starts: [CGFloat] = []
+        var x: CGFloat = 0
+        for item in PivotPage.allCases {
+            starts.append(x)
+            x += (titleWidths[item] ?? 180) + spacing
+        }
+        let lower = Int(progress.rounded(.down))
+        let upper = min(lower + 1, starts.count - 1)
+        let fraction = progress - CGFloat(lower)
+        let interpolated = starts[lower] + (starts[upper] - starts[lower]) * fraction
+        return 20 - interpolated
     }
 
     private var appBar: some View {
@@ -165,8 +243,8 @@ struct ContentView: View {
                 Text(error)
                     .font(.subheadline)
                     .foregroundStyle(Metro.dim)
-                Button("加载模拟数据预览") {
-                    viewModel.loadMockData(cityName: "上海")
+                Button("加载深圳天气") {
+                    Task { await loadDefaultCity() }
                 }
                 .font(.headline)
                 .foregroundStyle(Metro.accent)
@@ -229,9 +307,10 @@ private struct TodayPage: View {
                 Text("数据来源 Open-Meteo · 更新 \(snapshot.updatedAt.formatted(date: .omitted, time: .shortened))")
                     .font(.caption)
                     .foregroundStyle(Metro.faint)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 90)
             }
             .padding(.horizontal, 20)
+            .padding(.top, 4)
         }
     }
 
@@ -297,17 +376,17 @@ private struct HourlyPage: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
                 ForEach(Array(items.prefix(12))) { item in
-                    HStack(spacing: 14) {
+                    HStack(spacing: 9) {
                         Text(item.hourLabel)
                             .font(.system(size: 17, weight: .light))
                             .foregroundStyle(.white)
                             .monospacedDigit()
-                            .frame(width: 72, height: 64)
+                            .frame(width: 60, height: 60)
                             .background(Metro.accent)
                         Image(systemName: item.symbolName)
-                            .font(.system(size: 26, weight: .light))
+                            .font(.system(size: 24, weight: .light))
                             .foregroundStyle(.white)
-                            .frame(width: 36)
+                            .frame(width: 30)
                         column("TEMP", "\(Int(item.temperature.rounded()))°")
                         column("HUM", "\(Int((item.humidity * 100).rounded()))%")
                         column("PREC", "\(Int((item.precipitationChance * 100).rounded()))%")
@@ -324,15 +403,20 @@ private struct HourlyPage: View {
     private func column(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(1)
+                .font(.system(size: 9, weight: .semibold))
+                .tracking(0.5)
                 .foregroundStyle(Metro.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(value)
-                .font(.system(size: 19, weight: .light))
+                .font(.system(size: 18, weight: .light))
                 .foregroundStyle(.white)
                 .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
     }
 }
 
@@ -343,16 +427,16 @@ private struct DailyPage: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
                 ForEach(Array(snapshot.dailyForecast.prefix(7))) { item in
-                    HStack(spacing: 14) {
+                    HStack(spacing: 9) {
                         Text(item.dayLabel)
                             .font(.system(size: 17, weight: .light))
                             .foregroundStyle(.white)
-                            .frame(width: 72, height: 64)
+                            .frame(width: 60, height: 60)
                             .background(Metro.accent)
                         Image(systemName: item.symbolName)
-                            .font(.system(size: 26, weight: .light))
+                            .font(.system(size: 24, weight: .light))
                             .foregroundStyle(.white)
-                            .frame(width: 36)
+                            .frame(width: 30)
                         column("TEMP", "\(Int(item.lowTemperature.rounded()))°/\(Int(item.highTemperature.rounded()))°")
                         column("AVG HUM", "\(Int((item.averageHumidity * 100).rounded()))%")
                         column("MAX PREC", "\(Int((item.precipitationChance * 100).rounded()))%")
@@ -369,17 +453,20 @@ private struct DailyPage: View {
     private func column(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(1)
+                .font(.system(size: 9, weight: .semibold))
+                .tracking(0.5)
                 .foregroundStyle(Metro.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(value)
-                .font(.system(size: 19, weight: .light))
+                .font(.system(size: 18, weight: .light))
                 .foregroundStyle(.white)
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.65)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
     }
 }
 
@@ -387,7 +474,7 @@ private struct AboutPage: View {
     let updatedAt: Date
 
     private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
     }
 
     var body: some View {
@@ -397,7 +484,7 @@ private struct AboutPage: View {
                     ZStack(alignment: .bottomLeading) {
                         Rectangle().fill(Metro.accent)
                         Text("v\(version)")
-                            .font(.system(size: 26, weight: .light))
+                            .font(.system(size: 24, weight: .light))
                             .foregroundStyle(.white)
                             .padding(10)
                     }
@@ -444,7 +531,7 @@ private struct AboutPage: View {
                 .tracking(1)
                 .foregroundStyle(.white)
             Text(link)
-                .font(.system(size: 26, weight: .light))
+                .font(.system(size: 24, weight: .light))
                 .foregroundStyle(Metro.accent)
             Text(detail)
                 .font(.subheadline)
@@ -530,6 +617,23 @@ private struct CitySearchSheet: View {
             searchError = error.localizedDescription
         }
         isSearching = false
+    }
+}
+
+// MARK: - Pivot preference keys
+
+private struct PagerOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct TitleWidthKey: PreferenceKey {
+    static var defaultValue: [PivotPage: CGFloat] = [:]
+    static func reduce(value: inout [PivotPage: CGFloat],
+                       nextValue: () -> [PivotPage: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 

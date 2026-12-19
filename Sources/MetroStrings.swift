@@ -3,7 +3,7 @@ import Foundation
 // UI strings in the official Metro style: lowercase Pivot headers,
 // uppercase small labels, English condition names.
 enum MetroStrings {
-    static let appTitle = "WEATHER"
+    static let appTitle = "METRO WEATHER"
     static let noLocation = "NO LOCATION"
     static let pivotRightNow = "right now"
     static let pivotNext12Hours = "next 12 hours"

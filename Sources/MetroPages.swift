@@ -13,7 +13,7 @@ struct AboutPage: View {
     @State private var tab = 0 // 0 about, 1 changelog
 
     private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.4"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.5"
     }
 
     // Official Pivot header metrics: headers measured with the same
@@ -180,6 +180,12 @@ struct AboutPage: View {
 
     private var changelogContent: some View {
         VStack(alignment: .leading, spacing: 20) {
+            changelogEntry(
+                version: "[1.2.5]",
+                sections: [("Changed", [
+                    "Renamed to Metro Weather",
+                    "New Metro tile app icon: blue tile, white sun and cloud"
+                ])])
             changelogEntry(
                 version: "[1.2.4]",
                 sections: [("Changed", [

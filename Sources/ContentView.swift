@@ -1,10 +1,33 @@
 import CoreLocation
 import SwiftUI
 
+// Metro / HARU-style UI. Data layer (WeatherViewModel / Open-Meteo)
+// untouched; only presentation changed.
+
+private enum Metro {
+    static let background = Color(red: 0.04, green: 0.04, blue: 0.06)
+    static let accent = Color(red: 0.11, green: 0.42, blue: 0.95)
+    static let dim = Color.white.opacity(0.45)
+    static let faint = Color.white.opacity(0.28)
+}
+
+private enum PivotPage: Int, CaseIterable {
+    case today, hourly, daily, about
+    var title: String {
+        switch self {
+        case .today: return "right now"
+        case .hourly: return "next 12 hours"
+        case .daily: return "next 7 days"
+        case .about: return "about"
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var locationManager = LocationManager()
     @State private var viewModel = WeatherViewModel()
     @State private var showingSearch = false
+    @State private var page: PivotPage = .today
 
     init(viewModel: WeatherViewModel? = nil) {
         if let viewModel {
@@ -13,83 +36,41 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                LinearGradient(
-                    colors: viewModel.weather?.skyGradientColors ?? [
-                        Color(red: 0.14, green: 0.44, blue: 0.78),
-                        Color(red: 0.35, green: 0.65, blue: 0.90)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea()
+        ZStack {
+            Metro.background.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                header
+                pivotTitles
 
                 if let snapshot = viewModel.weather {
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 16) {
-                            if viewModel.usingMockData {
-                                MockDataBanner()
-                            }
-
-                            if let error = locationManager.errorMessage ?? viewModel.errorMessage {
-                                ErrorBanner(message: error)
-                            }
-
-                            CurrentWeatherHeader(snapshot: snapshot)
-
-                            HourlyForecastCard(items: snapshot.hourlyForecast)
-
-                            DailyForecastCard(
-                                items: snapshot.dailyForecast,
-                                currentTemp: snapshot.temperature,
-                                globalMin: snapshot.globalDailyMin,
-                                globalMax: snapshot.globalDailyMax
-                            )
-
-                            MetricsGridView(metrics: snapshot.metrics)
-
-                            WeatherAttributionFooter(updatedAt: snapshot.updatedAt)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 32)
+                    TabView(selection: $page) {
+                        TodayPage(snapshot: snapshot,
+                                  usingMockData: viewModel.usingMockData,
+                                  error: locationManager.errorMessage ?? viewModel.errorMessage)
+                            .tag(PivotPage.today)
+                        HourlyPage(items: snapshot.hourlyForecast)
+                            .tag(PivotPage.hourly)
+                        DailyPage(snapshot: snapshot)
+                            .tag(PivotPage.daily)
+                        AboutPage(updatedAt: snapshot.updatedAt)
+                            .tag(PivotPage.about)
                     }
-                    .refreshable {
-                        await viewModel.refresh(using: locationManager)
-                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
                 } else {
                     loadingOrEmptyView
+                        .frame(maxHeight: .infinity)
                 }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showingSearch = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.white)
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await viewModel.refresh(using: locationManager) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(.white)
-                    }
-                    .disabled(viewModel.isLoading)
-                }
-            }
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showingSearch) {
-                CitySearchSheet(locationManager: locationManager) { location, name in
-                    Task {
-                        await viewModel.loadWeather(for: location, cityName: name)
-                    }
-                }
+
+                appBar
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingSearch) {
+            CitySearchSheet(locationManager: locationManager) { location, name in
+                Task { await viewModel.loadWeather(for: location, cityName: name) }
+            }
+        }
         .task {
             if viewModel.weather == nil {
                 locationManager.requestPermissionAndLocate()
@@ -107,303 +88,372 @@ struct ContentView: View {
         }
     }
 
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("WEATHER")
+                .font(.system(size: 13, weight: .semibold))
+                .tracking(2)
+                .foregroundStyle(.white)
+            Spacer()
+            Text((viewModel.weather?.cityName ?? viewModel.selectedCityName).uppercased())
+                .font(.system(size: 13, weight: .semibold))
+                .tracking(1)
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
+    private var pivotTitles: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .firstTextBaseline, spacing: 22) {
+                    ForEach(PivotPage.allCases, id: \.self) { item in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) { page = item }
+                        } label: {
+                            Text(item.title)
+                                .font(.system(size: 44, weight: .light))
+                                .foregroundStyle(item == page ? .white : Metro.faint)
+                        }
+                        .buttonStyle(.plain)
+                        .id(item)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
+            }
+            .onChange(of: page) { _, newPage in
+                withAnimation { proxy.scrollTo(newPage, anchor: .leading) }
+            }
+        }
+    }
+
+    private var appBar: some View {
+        HStack(spacing: 28) {
+            appBarButton(systemImage: "magnifyingglass") { showingSearch = true }
+            appBarButton(systemImage: "arrow.clockwise") {
+                Task { await viewModel.refresh(using: locationManager) }
+            }
+            .disabled(viewModel.isLoading)
+            Spacer()
+            if viewModel.isLoading {
+                ProgressView().tint(Metro.accent)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private func appBarButton(systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .light))
+                .foregroundStyle(.white)
+                .frame(width: 42, height: 42)
+                .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var loadingOrEmptyView: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 16) {
             if let error = locationManager.errorMessage ?? viewModel.errorMessage {
-                Image(systemName: "location.slash.fill")
-                    .font(.system(size: 40))
-                    .foregroundStyle(.white.opacity(0.9))
+                Text("no data")
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(.white)
                 Text(error)
                     .font(.subheadline)
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 24)
+                    .foregroundStyle(Metro.dim)
                 Button("加载模拟数据预览") {
                     viewModel.loadMockData(cityName: "上海")
                 }
-                .buttonStyle(.borderedProminent)
+                .font(.headline)
+                .foregroundStyle(Metro.accent)
             } else {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.2)
+                ProgressView().tint(Metro.accent).scaleEffect(1.2)
                 Text("正在获取定位与天气...")
                     .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(Metro.dim)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
     }
 }
 
-// MARK: - Subviews
+// MARK: - Pages
 
-private struct CurrentWeatherHeader: View {
+private struct TodayPage: View {
     let snapshot: WeatherSnapshot
+    let usingMockData: Bool
+    let error: String?
 
     var body: some View {
-        VStack(spacing: 6) {
-            Text(snapshot.cityName)
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(.white)
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 22) {
+                if usingMockData {
+                    Text("当前为模拟预览数据")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Metro.accent)
+                }
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red.opacity(0.9))
+                }
 
-            Text("\(Int(snapshot.temperature.rounded()))°")
-                .font(.system(size: 88, weight: .thin))
-                .foregroundStyle(.white)
-                .monospacedDigit()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("CONDITION")
+                        .font(.system(size: 12, weight: .semibold))
+                        .tracking(1)
+                        .foregroundStyle(.white)
+                    HStack(alignment: .center, spacing: 14) {
+                        Image(systemName: snapshot.symbolName)
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundStyle(.white)
+                        Text(HaruText.condition(snapshot.conditionDescription))
+                            .font(.system(size: 34, weight: .light))
+                            .foregroundStyle(Metro.accent)
+                    }
+                }
 
-            HStack(spacing: 8) {
-                Image(systemName: snapshot.symbolName)
-                    .symbolRenderingMode(.multicolor)
-                    .font(.title3)
-                Text(snapshot.conditionDescription)
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.92))
+                metricRow("TEMPERATURE", "\(Int(snapshot.temperature.rounded()))°")
+                metricRow("FEELS LIKE", "\(Int(snapshot.feelsLike.rounded()))°")
+                metricRow("HUMIDITY", "\(Int((snapshot.humidity * 100).rounded()))%")
+                metricRow("PRECIPITATION", "\(Int(((snapshot.hourlyForecast.first?.precipitationChance ?? 0) * 100).rounded()))%")
+                metricRow("WIND SPEED", "\(Int(snapshot.windSpeedKmh.rounded())) km/h")
+                metricRow("WIND DIRECTION", HaruText.windDirection(snapshot.windDirection))
+                metricRow("PRESSURE", "\(Int(snapshot.pressureHpa.rounded())) hPa")
+
+                Text("数据来源 Open-Meteo · 更新 \(snapshot.updatedAt.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(Metro.faint)
+                    .padding(.bottom, 24)
             }
+            .padding(.horizontal, 20)
+        }
+    }
 
-            Text("最高 \(Int(snapshot.highTemperature.rounded()))°  最低 \(Int(snapshot.lowTemperature.rounded()))°")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.85))
+    private func metricRow(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+                .tracking(1)
+                .foregroundStyle(.white)
+            Text(value)
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(.white)
                 .monospacedDigit()
         }
-        .padding(.top, 8)
-        .padding(.bottom, 16)
     }
 }
 
-private struct HourlyForecastCard: View {
+// Chinese data-layer strings mapped to HARU-style lowercase English.
+private enum HaruText {
+    static func condition(_ chinese: String) -> String {
+        switch chinese {
+        case "晴朗": return "sunny"
+        case "晴间多云": return "mostly sunny"
+        case "多云": return "partly cloudy"
+        case "阴": return "overcast"
+        case "雾": return "foggy"
+        case "毛毛雨": return "drizzle"
+        case "冻毛毛雨": return "freezing drizzle"
+        case "雨": return "rain"
+        case "大雨": return "heavy rain"
+        case "冻雨": return "freezing rain"
+        case "雪": return "snow"
+        case "大雪": return "heavy snow"
+        case "雪粒": return "snow grains"
+        case "阵雨": return "showers"
+        case "暴雨": return "violent showers"
+        case "阵雪": return "snow showers"
+        case "雷阵雨": return "thunderstorm"
+        case "雷阵雨伴冰雹": return "thunderstorm with hail"
+        default: return chinese
+        }
+    }
+
+    static func windDirection(_ chinese: String) -> String {
+        switch chinese {
+        case "北": return "north"
+        case "东北": return "northeast"
+        case "东": return "east"
+        case "东南": return "southeast"
+        case "南": return "south"
+        case "西南": return "southwest"
+        case "西": return "west"
+        case "西北": return "northwest"
+        default: return chinese
+        }
+    }
+}
+
+private struct HourlyPage: View {
     let items: [HourlyWeatherItem]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("逐小时预报", systemImage: "clock")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.75))
-
-            Divider().overlay(.white.opacity(0.2))
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 20) {
-                    ForEach(items) { item in
-                        VStack(spacing: 10) {
-                            Text(item.hourLabel)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.white)
-                            Image(systemName: item.symbolName)
-                                .symbolRenderingMode(.multicolor)
-                                .font(.title3)
-                                .frame(height: 24)
-                            if item.precipitationChance >= 0.1 {
-                                Text("\(Int((item.precipitationChance * 100).rounded()))%")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.cyan)
-                                    .monospacedDigit()
-                            } else {
-                                Text(" ")
-                                    .font(.caption2)
-                            }
-                            Text("\(Int(item.temperature.rounded()))°")
-                                .font(.headline.weight(.medium))
-                                .foregroundStyle(.white)
-                                .monospacedDigit()
-                        }
-                        .frame(minWidth: 44)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-        }
-        .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-}
-
-private struct DailyForecastCard: View {
-    let items: [DailyWeatherItem]
-    let currentTemp: Double
-    let globalMin: Double
-    let globalMax: Double
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("10 天天气预报", systemImage: "calendar")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.75))
-
+        ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    Divider().overlay(.white.opacity(0.18))
-                    HStack(spacing: 12) {
-                        Text(item.dayLabel)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
-                            .frame(width: 48, alignment: .leading)
-
-                        VStack(spacing: 2) {
-                            Image(systemName: item.symbolName)
-                                .symbolRenderingMode(.multicolor)
-                                .font(.body)
-                            if item.precipitationChance >= 0.15 {
-                                Text("\(Int((item.precipitationChance * 100).rounded()))%")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.cyan)
-                                    .monospacedDigit()
-                            }
-                        }
-                        .frame(width: 36)
-
-                        Text("\(Int(item.lowTemperature.rounded()))°")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.7))
-                            .monospacedDigit()
-                            .frame(width: 32, alignment: .trailing)
-
-                        TemperatureRangeBar(
-                            low: item.lowTemperature,
-                            high: item.highTemperature,
-                            globalMin: globalMin,
-                            globalMax: globalMax,
-                            current: item.isToday ? currentTemp : nil
-                        )
-
-                        Text("\(Int(item.highTemperature.rounded()))°")
-                            .font(.subheadline.weight(.medium))
+                ForEach(Array(items.prefix(12))) { item in
+                    HStack(spacing: 14) {
+                        Text(item.hourLabel)
+                            .font(.system(size: 17, weight: .light))
                             .foregroundStyle(.white)
                             .monospacedDigit()
-                            .frame(width: 32, alignment: .trailing)
+                            .frame(width: 72, height: 64)
+                            .background(Metro.accent)
+                        Image(systemName: item.symbolName)
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(.white)
+                            .frame(width: 36)
+                        column("TEMP", "\(Int(item.temperature.rounded()))°")
+                        column("HUM", "\(Int((item.humidity * 100).rounded()))%")
+                        column("PREC", "\(Int((item.precipitationChance * 100).rounded()))%")
+                        column("WIND", "\(Int(item.windSpeedKmh.rounded()))")
                     }
-                    .padding(.vertical, 10)
-                    .accessibilityElement(children: .combine)
+                    .padding(.vertical, 8)
                 }
             }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
         }
-        .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func column(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(1)
+                .foregroundStyle(Metro.dim)
+            Text(value)
+                .font(.system(size: 19, weight: .light))
+                .foregroundStyle(.white)
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-private struct TemperatureRangeBar: View {
-    let low: Double
-    let high: Double
-    let globalMin: Double
-    let globalMax: Double
-    let current: Double?
+private struct DailyPage: View {
+    let snapshot: WeatherSnapshot
 
     var body: some View {
-        GeometryReader { proxy in
-            let totalSpan = max(globalMax - globalMin, 1)
-            let startRatio = max(0, min(1, (low - globalMin) / totalSpan))
-            let endRatio = max(startRatio, min(1, (high - globalMin) / totalSpan))
-            let width = proxy.size.width
-            let barStart = startRatio * width
-            let barWidth = max(6, (endRatio - startRatio) * width)
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.black.opacity(0.22))
-                    .frame(height: 5)
-
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [.cyan, .yellow, .orange],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: barWidth, height: 5)
-                    .offset(x: barStart)
-
-                if let current {
-                    let dotRatio = max(0, min(1, (current - globalMin) / totalSpan))
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 8, height: 8)
-                        .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 1))
-                        .offset(x: dotRatio * width - 4)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                ForEach(Array(snapshot.dailyForecast.prefix(7))) { item in
+                    HStack(spacing: 14) {
+                        Text(item.dayLabel)
+                            .font(.system(size: 17, weight: .light))
+                            .foregroundStyle(.white)
+                            .frame(width: 72, height: 64)
+                            .background(Metro.accent)
+                        Image(systemName: item.symbolName)
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(.white)
+                            .frame(width: 36)
+                        column("TEMP", "\(Int(item.lowTemperature.rounded()))°/\(Int(item.highTemperature.rounded()))°")
+                        column("AVG HUM", "\(Int((item.averageHumidity * 100).rounded()))%")
+                        column("MAX PREC", "\(Int((item.precipitationChance * 100).rounded()))%")
+                        column("MAX WIND", "\(Int(item.maxWindSpeedKmh.rounded()))")
+                    }
+                    .padding(.vertical, 8)
                 }
             }
-            .frame(maxHeight: .infinity)
-        }
-        .frame(height: 16)
-    }
-}
-
-private struct MetricsGridView: View {
-    let metrics: [WeatherMetricItem]
-
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
-    ]
-
-    var body: some View {
-        LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(metrics) { metric in
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(metric.title, systemImage: metric.systemImage)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.72))
-
-                    Text(metric.value)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .monospacedDigit()
-
-                    Spacer(minLength: 0)
-
-                    Text(metric.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-                .padding(14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
         }
     }
-}
 
-private struct MockDataBanner: View {
-    var body: some View {
-        Label("当前为模拟预览数据（配置 WeatherKit 权限后自动切换实时数据）", systemImage: "info.circle")
-            .font(.caption)
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    private func column(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(1)
+                .foregroundStyle(Metro.dim)
+            Text(value)
+                .font(.system(size: 19, weight: .light))
+                .foregroundStyle(.white)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-private struct ErrorBanner: View {
-    let message: String
-
-    var body: some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
-            .font(.caption)
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.red.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
-
-private struct WeatherAttributionFooter: View {
+private struct AboutPage: View {
     let updatedAt: Date
 
+    private var version: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
-            Text(" Weather · 数据来源 WeatherKit")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.7))
-            Text("更新时间：\(updatedAt.formatted(date: .omitted, time: .shortened))")
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.55))
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(alignment: .top, spacing: 20) {
+                    ZStack(alignment: .bottomLeading) {
+                        Rectangle().fill(Metro.accent)
+                        Text("v\(version)")
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(.white)
+                            .padding(10)
+                    }
+                    .frame(width: 132, height: 132)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("WEATHER")
+                            .font(.system(size: 12, weight: .semibold))
+                            .tracking(2)
+                            .foregroundStyle(.white)
+                        Text("Metro")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(Metro.accent)
+                        Text("made with love <3")
+                            .font(.subheadline)
+                            .foregroundStyle(Metro.dim)
+                            .padding(.top, 14)
+                    }
+                }
+
+                aboutSection(label: "WEATHER FORECAST & GEOCODING API",
+                             link: "Open-Meteo Weather API",
+                             detail: "Open-Meteo.com")
+                aboutSection(label: "WEATHER ICONS",
+                             link: "SF Symbols",
+                             detail: "Apple")
+                aboutSection(label: "DESIGN",
+                             link: "Metro / Pivot",
+                             detail: "inspired by Windows Phone")
+                aboutSection(label: "LAST UPDATED",
+                             link: updatedAt.formatted(date: .abbreviated, time: .shortened),
+                             detail: "数据来源 Open-Meteo")
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 24)
         }
-        .padding(.top, 8)
+    }
+
+    private func aboutSection(label: String, link: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+                .tracking(1)
+                .foregroundStyle(.white)
+            Text(link)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(Metro.accent)
+            Text(detail)
+                .font(.subheadline)
+                .foregroundStyle(Metro.dim)
+        }
     }
 }
+
+// MARK: - City search (logic unchanged, Metro styling)
 
 private struct CitySearchSheet: View {
     let locationManager: LocationManager
@@ -415,6 +465,7 @@ private struct CitySearchSheet: View {
     @State private var isSearching = false
 
     private let presets: [(String, Double, Double)] = [
+        ("深圳", 22.5455, 114.0683),
         ("北京", 39.9042, 116.4074),
         ("上海", 31.2304, 121.4737),
         ("洛杉矶", 34.0522, -118.2437),
@@ -437,9 +488,12 @@ private struct CitySearchSheet: View {
                             onSelect(CLLocation(latitude: city.1, longitude: city.2), city.0)
                             dismiss()
                         }
+                        .foregroundStyle(Metro.accent)
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Metro.background)
             .navigationTitle("切换城市")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "输入城市名（如 杭州 / Seattle）")
@@ -462,6 +516,7 @@ private struct CitySearchSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 
     private func performSearch() async {

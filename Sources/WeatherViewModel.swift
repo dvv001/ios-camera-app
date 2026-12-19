@@ -72,7 +72,9 @@ final class WeatherViewModel {
                 hourLabel: offset == 0 ? "现在" : hourFormatter.string(from: date),
                 symbolName: symbol,
                 temperature: temp,
-                precipitationChance: rain
+                precipitationChance: rain,
+                humidity: 0.56,
+                windSpeedKmh: 14
             )
         }
 
@@ -98,6 +100,8 @@ final class WeatherViewModel {
                 lowTemperature: item.0,
                 highTemperature: item.1,
                 precipitationChance: item.3,
+                averageHumidity: 0.56,
+                maxWindSpeedKmh: 20,
                 isToday: index == 0
             )
         }
@@ -167,6 +171,8 @@ final class WeatherViewModel {
             let temperature: [Double]
             let weatherCode: [Int]
             let precipitationProbability: [Double?]
+            let humidity: [Double?]
+            let windSpeed: [Double?]
             let visibility: [Double?]
             let uvIndex: [Double?]
             let pressure: [Double?]
@@ -177,6 +183,8 @@ final class WeatherViewModel {
                 case temperature = "temperature_2m"
                 case weatherCode = "weather_code"
                 case precipitationProbability = "precipitation_probability"
+                case humidity = "relative_humidity_2m"
+                case windSpeed = "wind_speed_10m"
                 case visibility
                 case uvIndex = "uv_index"
                 case pressure = "pressure_msl"
@@ -192,6 +200,8 @@ final class WeatherViewModel {
             let sunrise: [String]
             let sunset: [String]
             let precipitationProbabilityMax: [Double?]
+            let humidityMean: [Double?]
+            let windSpeedMax: [Double?]
 
             enum CodingKeys: String, CodingKey {
                 case time
@@ -201,6 +211,8 @@ final class WeatherViewModel {
                 case sunrise
                 case sunset
                 case precipitationProbabilityMax = "precipitation_probability_max"
+                case humidityMean = "relative_humidity_2m_mean"
+                case windSpeedMax = "wind_speed_10m_max"
             }
         }
 
@@ -221,8 +233,8 @@ final class WeatherViewModel {
             URLQueryItem(name: "latitude", value: String(location.coordinate.latitude)),
             URLQueryItem(name: "longitude", value: String(location.coordinate.longitude)),
             URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,precipitation_probability,visibility,uv_index,pressure_msl,is_day"),
-            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"),
+            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,precipitation_probability,relative_humidity_2m,wind_speed_10m,visibility,uv_index,pressure_msl,is_day"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,relative_humidity_2m_mean,wind_speed_10m_max"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "10")
         ]
@@ -325,7 +337,9 @@ final class WeatherViewModel {
                 hourLabel: offset == 0 ? "现在" : hourFormatter.string(from: hourlyDates[index]),
                 symbolName: symbolName(forWMOCode: response.hourly.weatherCode[index], isDaylight: response.hourly.isDay[index] != 0),
                 temperature: response.hourly.temperature[index],
-                precipitationChance: (response.hourly.precipitationProbability[index] ?? 0) / 100
+                precipitationChance: (response.hourly.precipitationProbability[index] ?? 0) / 100,
+                humidity: (response.hourly.humidity[index] ?? 0) / 100,
+                windSpeedKmh: response.hourly.windSpeed[index] ?? 0
             )
         }
 
@@ -339,6 +353,8 @@ final class WeatherViewModel {
                 lowTemperature: response.daily.temperatureMin[index],
                 highTemperature: response.daily.temperatureMax[index],
                 precipitationChance: (response.daily.precipitationProbabilityMax[index] ?? 0) / 100,
+                averageHumidity: (response.daily.humidityMean[index] ?? 0) / 100,
+                maxWindSpeedKmh: response.daily.windSpeedMax[index] ?? 0,
                 isToday: isToday
             )
         }

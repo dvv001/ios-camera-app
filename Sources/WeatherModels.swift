@@ -104,6 +104,8 @@ struct HourlyWeatherItem: Identifiable, Equatable {
     let symbolName: String
     let temperature: Double
     let precipitationChance: Double
+    let humidity: Double          // 0.0 ... 1.0
+    let windSpeedKmh: Double
 }
 
 struct DailyWeatherItem: Identifiable, Equatable {
@@ -113,6 +115,8 @@ struct DailyWeatherItem: Identifiable, Equatable {
     let lowTemperature: Double
     let highTemperature: Double
     let precipitationChance: Double
+    let averageHumidity: Double   // 0.0 ... 1.0
+    let maxWindSpeedKmh: Double
     let isToday: Bool
 }
 

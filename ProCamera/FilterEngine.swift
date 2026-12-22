@@ -1,6 +1,7 @@
 import CoreImage
 import CoreVideo
 import Foundation
+import ImageIO
 import Metal
 import UIKit
 
@@ -146,25 +147,46 @@ enum FilterEngine {
 
     /// Applies `lut` when non-nil (falling back to the built-in filter if
     /// the LUT cannot be parsed), otherwise the built-in `filter`.
-    static func apply(_ filter: PhotoFilter, lut: CustomLUT?, to image: CIImage) -> CIImage {
+    /// `intensity` in 0...1 blends between the original image and filtered result.
+    static func apply(_ filter: PhotoFilter,
+                      lut: CustomLUT?,
+                      to image: CIImage,
+                      intensity: Float = 1.0) -> CIImage {
+        let clampedIntensity = min(max(intensity, 0), 1)
+        guard clampedIntensity > 0.001 else { return image }
+
+        let baseExtent = image.extent
+        let filtered: CIImage
         if let lut = lut, let result = applyLUT(lut, to: image) {
-            return result
+            filtered = result
+        } else {
+            filtered = applyBuiltIn(filter, to: image)
         }
-        return applyBuiltIn(filter, to: image)
+        let aligned = baseExtent.isInfinite ? filtered : filtered.cropped(to: baseExtent)
+        guard clampedIntensity < 0.999 else { return aligned }
+        return blend(original: image, filtered: aligned, intensity: CGFloat(clampedIntensity))
     }
 
-    /// Decodes photo data (honouring EXIF orientation), applies the filter
-    /// and re-encodes as JPEG in sRGB. With no filter and no LUT the
-    /// original data is returned untouched (keeps EXIF and quality).
-    static func filteredPhotoData(_ data: Data, filter: PhotoFilter, lut: CustomLUT?) -> Data? {
-        if filter == .none && lut == nil {
+    /// Decodes photo data (honouring EXIF orientation), applies the filter,
+    /// preserves camera/GPS/EXIF metadata (with orientation reset to upright),
+    /// and re-encodes as Display P3 HEIF (fallback sRGB JPEG). With no filter
+    /// and no LUT (or intensity == 0) the original data is returned untouched.
+    static func filteredPhotoData(_ data: Data,
+                                  filter: PhotoFilter,
+                                  lut: CustomLUT?,
+                                  intensity: Float = 1.0) -> Data? {
+        if (filter == .none && lut == nil) || intensity <= 0.001 {
             return data
         }
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]),
               !image.extent.isInfinite, !image.extent.isEmpty else {
             return nil
         }
-        let filtered = apply(filter, lut: lut, to: image).cropped(to: image.extent)
+        let preserved = preservedMetadata(from: image.properties)
+        let filtered = apply(filter, lut: lut, to: image, intensity: intensity)
+            .cropped(to: image.extent)
+            .settingProperties(preserved)
+
         // 成片不降格：HEIF + Display P3（保广色域），失败回退 sRGB JPEG
         if let p3 = displayP3,
            let heif = context.heifRepresentation(of: filtered, format: .RGBA8,
@@ -181,6 +203,7 @@ enum FilterEngine {
     static func previewImage(from pixelBuffer: CVPixelBuffer,
                              filter: PhotoFilter,
                              lut: CustomLUT?,
+                             intensity: Float = 1.0,
                              maxDimension: CGFloat) -> UIImage? {
         guard maxDimension > 0 else { return nil }
         let image = CIImage(cvPixelBuffer: pixelBuffer)
@@ -193,7 +216,7 @@ enum FilterEngine {
             let scale = maxDimension / longest
             scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
-        let filtered = apply(filter, lut: lut, to: scaled)
+        let filtered = apply(filter, lut: lut, to: scaled, intensity: intensity)
         let rect = filtered.extent.integral
         // 与成片同一输出色彩空间（Display P3），预览不走样
         guard !rect.isEmpty,
@@ -236,6 +259,15 @@ enum FilterEngine {
         invalidateCache(forPath: destination.path)
         return CustomLUT(name: destination.deletingPathExtension().lastPathComponent,
                          url: destination)
+    }
+
+    /// Deletes an imported .cube LUT file and removes it from the parsed cache.
+    static func deleteLUT(_ lut: CustomLUT) throws {
+        invalidateCache(forPath: lut.url.path)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: lut.url.path) {
+            try fm.removeItem(at: lut.url)
+        }
     }
 
     /// All .cube files currently in Documents/LUTs/, sorted by name.
@@ -532,11 +564,42 @@ enum FilterEngine {
         return (curve[index] * (1 - fraction) + curve[index + 1] * fraction) / 1023
     }
 
+    // MARK: Intensity blend & metadata preservation
+
+    /// Uses Core Image's built-in CIDissolveTransition (0 = original, 1 = filtered)
+    /// to avoid premultiplied-alpha pitfalls across linear/display color spaces.
+    private static func blend(original: CIImage, filtered: CIImage, intensity: CGFloat) -> CIImage {
+        guard let dissolve = CIFilter(name: "CIDissolveTransition") else { return filtered }
+        dissolve.setValue(original, forKey: kCIInputImageKey)
+        dissolve.setValue(filtered, forKey: kCIInputTargetImageKey)
+        dissolve.setValue(intensity, forKey: kCIInputTimeKey)
+        return dissolve.outputImage ?? filtered
+    }
+
+    /// Keeps safe camera/GPS/EXIF metadata while resetting orientation to upright (1),
+    /// because `.applyOrientationProperty: true` already rotated the decoded pixels.
+    private static func preservedMetadata(from properties: [String: Any]) -> [String: Any] {
+        var result = properties
+        result[kCGImagePropertyOrientation as String] = 1
+        if var tiff = result[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            result[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        return result
+    }
+
     // MARK: LUT (.cube) support
 
     private struct CubeData {
         let dimension: Int
         let data: Data
+        let domainMin: (Float, Float, Float)
+        let domainMax: (Float, Float, Float)
+
+        var hasCustomDomain: Bool {
+            domainMin.0 != 0 || domainMin.1 != 0 || domainMin.2 != 0
+                || domainMax.0 != 1 || domainMax.1 != 1 || domainMax.2 != 1
+        }
     }
 
     private static var cubeCache: [String: CubeData] = [:]
@@ -548,7 +611,23 @@ enum FilterEngine {
               let filter = CIFilter(name: "CIColorCubeWithColorSpace") else {
             return nil
         }
-        filter.setValue(image, forKey: kCIInputImageKey)
+        var input = image
+        if cube.hasCustomDomain {
+            let sr = CGFloat(1.0 / max(cube.domainMax.0 - cube.domainMin.0, 1e-6))
+            let sg = CGFloat(1.0 / max(cube.domainMax.1 - cube.domainMin.1, 1e-6))
+            let sb = CGFloat(1.0 / max(cube.domainMax.2 - cube.domainMin.2, 1e-6))
+            let br = -CGFloat(cube.domainMin.0) * sr
+            let bg = -CGFloat(cube.domainMin.1) * sg
+            let bb = -CGFloat(cube.domainMin.2) * sb
+            input = run("CIColorMatrix", on: input) { matrix in
+                matrix.setValue(CIVector(x: sr, y: 0, z: 0, w: 0), forKey: "inputRVector")
+                matrix.setValue(CIVector(x: 0, y: sg, z: 0, w: 0), forKey: "inputGVector")
+                matrix.setValue(CIVector(x: 0, y: 0, z: sb, w: 0), forKey: "inputBVector")
+                matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                matrix.setValue(CIVector(x: br, y: bg, z: bb, w: 0), forKey: "inputBiasVector")
+            }
+        }
+        filter.setValue(input, forKey: kCIInputImageKey)
         filter.setValue(cube.dimension, forKey: "inputCubeDimension")
         filter.setValue(cube.data, forKey: "inputCubeData")
         filter.setValue(colorSpace, forKey: "inputColorSpace")
@@ -587,8 +666,8 @@ enum FilterEngine {
     }
 
     /// Parses an Adobe .cube 3D LUT. Rows are R-fastest, which matches the
-    /// ordering CIColorCubeWithColorSpace expects. DOMAIN_MIN/MAX other
-    /// than 0...1 are not honoured (values are clamped to 0...1).
+    /// ordering CIColorCubeWithColorSpace expects. DOMAIN_MIN / DOMAIN_MAX
+    /// are parsed and normalized prior to cube lookup.
     private static func parseCube(at url: URL) throws -> CubeData {
         // 先查大小再读入，防误选大文件先吃内存
         if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size]
@@ -602,6 +681,8 @@ enum FilterEngine {
         let text = String(decoding: raw, as: UTF8.self)
 
         var dimension = 0
+        var domainMin: (Float, Float, Float) = (0, 0, 0)
+        var domainMax: (Float, Float, Float) = (1, 1, 1)
         var floats: [Float] = []
 
         for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
@@ -624,7 +705,21 @@ enum FilterEngine {
             if keyword == "LUT_1D_SIZE" {
                 throw lutError("不支持 1D LUT")
             }
-            // TITLE / DOMAIN_MIN / DOMAIN_MAX and any other keyword lines.
+            if keyword == "DOMAIN_MIN", tokens.count >= 4,
+               let r = Float(tokens[1]), r.isFinite,
+               let g = Float(tokens[2]), g.isFinite,
+               let b = Float(tokens[3]), b.isFinite {
+                domainMin = (r, g, b)
+                continue
+            }
+            if keyword == "DOMAIN_MAX", tokens.count >= 4,
+               let r = Float(tokens[1]), r.isFinite,
+               let g = Float(tokens[2]), g.isFinite,
+               let b = Float(tokens[3]), b.isFinite {
+                domainMax = (r, g, b)
+                continue
+            }
+            // TITLE and any other keyword lines.
             if first.first?.isLetter == true { continue }
 
             guard tokens.count >= 3,
@@ -646,8 +741,14 @@ enum FilterEngine {
         guard dimension >= 2, floats.count == dimension * dimension * dimension * 4 else {
             throw lutError("LUT 数据不完整")
         }
+        guard domainMax.0 > domainMin.0,
+              domainMax.1 > domainMin.1,
+              domainMax.2 > domainMin.2 else {
+            throw lutError("LUT DOMAIN 范围无效")
+        }
         let data = floats.withUnsafeBufferPointer { Data(buffer: $0) }
-        return CubeData(dimension: dimension, data: data)
+        return CubeData(dimension: dimension, data: data,
+                        domainMin: domainMin, domainMax: domainMax)
     }
 
     private static func lutsDirectory() throws -> URL {

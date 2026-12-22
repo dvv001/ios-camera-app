@@ -82,7 +82,75 @@ struct GridOverlay: View {
                     path.addLine(to: CGPoint(x: w, y: y))
                 }
             }
-            .stroke(Color.white.opacity(0.45), lineWidth: 1)
+            .stroke(Color.white.opacity(0.42), lineWidth: 0.75)
+        }
+    }
+}
+
+/// 动画对焦框 —— 弹性缩小落位，带四边短刻度（贴近原生相机手感）。
+struct FocusReticleView: View {
+    let point: CGPoint
+    @State private var appeared = false
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .stroke(Color.yellow, lineWidth: 1.5)
+                .frame(width: 68, height: 68)
+            // 四边向内短刻度
+            Path { p in
+                let half: CGFloat = 34
+                let tick: CGFloat = 5
+                p.move(to: CGPoint(x: half, y: 0)); p.addLine(to: CGPoint(x: half, y: tick))
+                p.move(to: CGPoint(x: half, y: 68)); p.addLine(to: CGPoint(x: half, y: 68 - tick))
+                p.move(to: CGPoint(x: 0, y: half)); p.addLine(to: CGPoint(x: tick, y: half))
+                p.move(to: CGPoint(x: 68, y: half)); p.addLine(to: CGPoint(x: 68 - tick, y: half))
+            }
+            .stroke(Color.yellow, lineWidth: 1.2)
+            .frame(width: 68, height: 68)
+        }
+        .scaleEffect(appeared ? 1.0 : 1.35)
+        .opacity(appeared ? 0.95 : 0.4)
+        .position(point)
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.7)) {
+                appeared = true
+            }
+        }
+    }
+}
+
+/// 电子水平仪 —— 独立订阅 HorizonLevelMonitor，避免 30Hz 传感器更新拖累主界面重绘。
+struct HorizonLevelOverlay: View {
+    @ObservedObject var monitor: HorizonLevelMonitor
+
+    var body: some View {
+        if !monitor.isFlat {
+            let color: Color = monitor.isLevel ? .yellow : .white.opacity(0.7)
+            let degrees = monitor.rollRadians * 180.0 / .pi
+            ZStack {
+                // 中央水平基准短刻线
+                HStack(spacing: 44) {
+                    Rectangle().fill(color.opacity(0.85)).frame(width: 24, height: 1.5)
+                    Rectangle().fill(color.opacity(0.85)).frame(width: 24, height: 1.5)
+                }
+                // 随手机横滚旋转的水平线
+                Rectangle()
+                    .fill(color)
+                    .frame(width: monitor.isLevel ? 140 : 112, height: monitor.isLevel ? 2.0 : 1.5)
+                    .rotationEffect(.radians(-monitor.rollRadians))
+                    .shadow(color: .black.opacity(0.5), radius: 1.5)
+                if abs(degrees) >= 0.5 && !monitor.isLevel {
+                    Text(String(format: "%.0f°", abs(degrees)))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.85))
+                        .shadow(color: .black.opacity(0.6), radius: 1.5)
+                        .offset(y: -16)
+                }
+            }
+            .animation(.easeOut(duration: 0.08), value: monitor.isLevel)
+            .allowsHitTesting(false)
         }
     }
 }
@@ -108,28 +176,52 @@ struct OverlayImageView: View {
     }
 }
 
-/// 小直方图：bins（通常 64 个）按最大值归一化画竖条。
+/// 小直方图：bins（通常 64 个）按最大值归一化绘制，并在左右顶角提示死黑/过曝裁切。
 struct HistogramView: View {
     let bins: [Float]
+    var shadowClipRatio: Float = 0
+    var highlightClipRatio: Float = 0
 
     var body: some View {
-        Canvas { context, size in
-            guard !bins.isEmpty else { return }
-            let peak = max(bins.max() ?? 0, 0.0001)
-            let barWidth = size.width / CGFloat(bins.count)
-            for (index, value) in bins.enumerated() {
-                let fraction = CGFloat(max(0, min(value / peak, 1)))
-                let height = max(1, fraction * size.height)
-                let rect = CGRect(
-                    x: CGFloat(index) * barWidth,
-                    y: size.height - height,
-                    width: max(1, barWidth - 0.5),
-                    height: height
-                )
-                context.fill(Path(rect), with: .color(Color.white.opacity(0.85)))
+        VStack(spacing: 2) {
+            Canvas { context, size in
+                guard !bins.isEmpty else { return }
+                let peak = max(bins.max() ?? 0, 0.0001)
+                let barWidth = size.width / CGFloat(bins.count)
+                for (index, value) in bins.enumerated() {
+                    let fraction = CGFloat(max(0, min(value / peak, 1)))
+                    let height = max(1, fraction * size.height)
+                    let rect = CGRect(
+                        x: CGFloat(index) * barWidth,
+                        y: size.height - height,
+                        width: max(1, barWidth - 0.5),
+                        height: height
+                    )
+                    let barColor: Color
+                    if index == bins.count - 1 && highlightClipRatio > 0.015 {
+                        barColor = .red.opacity(0.95)
+                    } else if index == 0 && shadowClipRatio > 0.015 {
+                        barColor = .cyan.opacity(0.9)
+                    } else {
+                        barColor = .white.opacity(0.86)
+                    }
+                    context.fill(Path(rect), with: .color(barColor))
+                }
             }
+            .frame(width: 96, height: 36)
+
+            // 过曝/欠曝指示条
+            HStack {
+                Circle()
+                    .fill(shadowClipRatio > 0.015 ? Color.cyan : Color.white.opacity(0.18))
+                    .frame(width: 4, height: 4)
+                Spacer(minLength: 0)
+                Circle()
+                    .fill(highlightClipRatio > 0.015 ? Color.red : Color.white.opacity(0.18))
+                    .frame(width: 4, height: 4)
+            }
+            .frame(width: 92, height: 4)
         }
-        .frame(width: 96, height: 40)
         .padding(4)
         .background(Color.black.opacity(0.45))
         .clipShape(RoundedRectangle(cornerRadius: 8))

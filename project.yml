@@ -12,6 +12,24 @@ targets:
     platform: iOS
     sources:
       - ProCamera
+    # Metro icon ships as base64 text at repo root (push-files is text-only)
+    # and is decoded + resized here before the asset catalog compiles
+    # (WeatherApp/Desire-proven route).
+    preBuildScripts:
+      - name: Decode AppIcon
+        basedOnDependencyAnalysis: false
+        script: |
+          ICON="$SRCROOT/ProCamera/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON"
+          base64 -D -i "$SRCROOT/AppIcon1024.png.b64" -o "$ICON/AppIcon1024.png"
+          sips -z 40 40 "$ICON/AppIcon1024.png" --out "$ICON/icon-20@2x.png" >/dev/null
+          sips -z 60 60 "$ICON/AppIcon1024.png" --out "$ICON/icon-20@3x.png" >/dev/null
+          sips -z 58 58 "$ICON/AppIcon1024.png" --out "$ICON/icon-29@2x.png" >/dev/null
+          sips -z 87 87 "$ICON/AppIcon1024.png" --out "$ICON/icon-29@3x.png" >/dev/null
+          sips -z 80 80 "$ICON/AppIcon1024.png" --out "$ICON/icon-40@2x.png" >/dev/null
+          sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-40@3x.png" >/dev/null
+          sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@3x.png" >/dev/null
     info:
       path: ProCamera/Info.plist
       properties:
@@ -35,5 +53,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.procamera
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "2.1"
+        CURRENT_PROJECT_VERSION: "9"

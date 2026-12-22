@@ -20,13 +20,16 @@ import UniformTypeIdentifiers
 /// - 横屏：左侧控制列 + 右侧快门列（快门靠右居中），同样不溢出。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
+    @StateObject private var levelMonitor = HorizonLevelMonitor()
     @State private var showGallery = false
+    @State private var showDiagnostics = false
     @State private var showLUTImporter = false
     @State private var showSettings = false
     @State private var showProPanel = true
     @State private var pinchBase: CGFloat = 1
     @State private var focusBoxPoint: CGPoint?
     @State private var focusBoxToken = 0
+    @State private var shutterFlashOpacity: Double = 0
 
     var body: some View {
         // 注意：GeometryReader 不能自己 ignoresSafeArea——那样 geo.safeAreaInsets
@@ -57,16 +60,35 @@ struct ContentView: View {
         }
         .dynamicTypeSize(.medium)
         .preferredColorScheme(.dark)
-        .onAppear { camera.start() }
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            camera.start()
+            if camera.showLevel { levelMonitor.start() }
+        }
+        .onChange(of: camera.showLevel) { enabled in
+            if enabled { levelMonitor.start() } else { levelMonitor.stop() }
+        }
         .onChange(of: camera.currentLensID) { _ in pinchBase = 1 }
-        .onDisappear { camera.stop() }
+        .onChange(of: camera.shutterFlashToken) { _ in
+            shutterFlashOpacity = 0.65
+            withAnimation(.easeOut(duration: 0.16)) {
+                shutterFlashOpacity = 0
+            }
+        }
+        .onDisappear {
+            levelMonitor.stop()
+            camera.stop()
+        }
         .alert("提示", isPresented: noticeBinding) {
             Button("好") { camera.notice = nil }
         } message: {
             Text(camera.notice ?? "")
         }
         .sheet(isPresented: $showGallery) {
-            GalleryView(items: camera.recentItems)
+            GalleryView(items: camera.recentItems, availableLUTs: camera.availableLUTs)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            diagnosticsSheet
         }
         .fileImporter(
             isPresented: $showLUTImporter,
@@ -75,8 +97,8 @@ struct ContentView: View {
             switch result {
             case .success(let url):
                 camera.importLUT(from: url)
-            case .failure:
-                camera.notice = "LUT 文件选择失败，请重试。"
+            case .failure(let error):
+                camera.notice = "LUT 文件选择失败：\(error.localizedDescription)"
             }
         }
     }
@@ -94,7 +116,7 @@ struct ContentView: View {
                 focusBoxPoint = layerPoint
                 focusBoxToken += 1
                 let token = focusBoxToken
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) {
                     if focusBoxToken == token { focusBoxPoint = nil }
                 }
                 camera.focusAndExpose(at: point)
@@ -112,15 +134,30 @@ struct ContentView: View {
                 OverlayImageView(image: peaking, opacity: 0.8, size: size)
             }
             if let focusBoxPoint {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(Color.yellow, lineWidth: 1.5)
-                    .frame(width: 64, height: 64)
-                    .position(focusBoxPoint)
-                    .allowsHitTesting(false)
+                FocusReticleView(point: focusBoxPoint)
+                    .id(focusBoxToken)
             }
             if camera.showGrid {
                 GridOverlay()
                     .frame(width: size.width, height: size.height)
+                    .allowsHitTesting(false)
+            }
+            if camera.showLevel {
+                HorizonLevelOverlay(monitor: levelMonitor)
+                    .frame(width: size.width, height: size.height)
+            }
+            if camera.countdownRemaining > 0 {
+                Text("\(camera.countdownRemaining)")
+                    .font(.system(size: 88, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.65), radius: 10)
+                    .allowsHitTesting(false)
+                    .transition(.scale.combined(with: .opacity))
+            }
+            if shutterFlashOpacity > 0.001 {
+                Color.black
+                    .frame(width: size.width, height: size.height)
+                    .opacity(shutterFlashOpacity)
                     .allowsHitTesting(false)
             }
         }
@@ -137,7 +174,9 @@ struct ContentView: View {
             statusBanner
             if camera.showHistogram && !camera.histogram.isEmpty {
                 HStack {
-                    HistogramView(bins: camera.histogram)
+                    HistogramView(bins: camera.histogram,
+              shadowClipRatio: camera.shadowClipRatio,
+              highlightClipRatio: camera.highlightClipRatio)
                     Spacer(minLength: 0)
                 }
                 .frame(width: contentWidth)
@@ -181,7 +220,9 @@ struct ContentView: View {
                 statusBanner
                 if camera.showHistogram && !camera.histogram.isEmpty {
                     HStack {
-                        HistogramView(bins: camera.histogram)
+                        HistogramView(bins: camera.histogram,
+              shadowClipRatio: camera.shadowClipRatio,
+              highlightClipRatio: camera.highlightClipRatio)
                         Spacer(minLength: 0)
                     }
                     .frame(width: leftWidth)
@@ -318,7 +359,35 @@ struct ContentView: View {
 
     @ViewBuilder
     private var statusBanner: some View {
-        if camera.isStacking {
+        if camera.isRecording {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 8, height: 8)
+                Text(formatDuration(camera.recordingDuration))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background(Color.black.opacity(0.55))
+            .clipShape(Capsule())
+        } else if camera.isExportingVideo {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .accentColor(.yellow)
+                Text("正在导出滤镜视频…")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color.black.opacity(0.55))
+            .clipShape(Capsule())
+        } else if camera.isStacking {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
@@ -341,10 +410,33 @@ struct ContentView: View {
                 .frame(height: 28)
                 .background(Color.black.opacity(0.5))
                 .clipShape(Capsule())
+        } else if camera.selfTimer != .off && camera.mode == .photo && camera.creativeMode == .normal {
+            HStack(spacing: 4) {
+                Image(systemName: "timer")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(camera.selfTimer.label)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+            .foregroundColor(.yellow)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(Color.black.opacity(0.45))
+            .clipShape(Capsule())
         }
     }
 
-    // MARK: - 次级设置面板：格式/Live/滤镜/视频规格/防抖/导入 LUT
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        let total = max(0, Int(duration.rounded(.down)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    // MARK: - 次级设置面板：格式/Live/滤镜/视频规格/防抖/水平仪/定时/能力画像/导入 LUT
     // 宽度显式 = 传入宽度（屏宽-24），在快门行上方收放，不遮快门。
 
     private func settingsPanel(width: CGFloat, maxContentHeight: CGFloat) -> some View {
@@ -353,9 +445,45 @@ struct ContentView: View {
         // 横屏高度不够时靠外层暂隐镜头/模式行让位（maxContentHeight 保留兼容签名）。
         let innerWidth = width - 20
         return VStack(alignment: .leading, spacing: 8) {
-            panelHeader(title: "设置") {
-                withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
+            HStack(spacing: 8) {
+                Text("设置")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                if let cap = camera.capability {
+                    Button {
+                        CameraHaptics.selection()
+                        showDiagnostics = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(cap.tier.rawValue)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(Color.white.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) { showSettings = false }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("收起")
+                            .font(.system(size: 12, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundColor(.yellow)
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
+                }
             }
+            .frame(height: 24)
+
             if camera.mode == .photo {
                 if camera.creativeMode == .timelapse {
                     timelapseRow(width: innerWidth)
@@ -365,13 +493,32 @@ struct ContentView: View {
                 videoRows(width: innerWidth)
             }
             filterRow(width: innerWidth)
+            utilityRow(width: innerWidth)
         }
         .frame(width: innerWidth)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.55))
+        .background(Color.black.opacity(0.58))
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .simultaneousGesture(panelSwipeDown { showSettings = false })
+    }
+
+    /// 辅助开关行：水平仪 + 定时自拍（放设置面板防顶部图标溢出小屏）
+    private func utilityRow(width: CGFloat) -> some View {
+        chipScroll(width: width) {
+            chip("水平仪", selected: camera.showLevel) {
+                CameraHaptics.selection()
+                camera.showLevel.toggle()
+            }
+            if camera.mode == .photo && camera.creativeMode == .normal {
+                ForEach(SelfTimerOption.allCases) { option in
+                    chip("定时·\(option.label)", selected: camera.selfTimer == option) {
+                        CameraHaptics.selection()
+                        camera.selfTimer = option
+                    }
+                }
+            }
+        }
     }
 
     /// 面板标题行：标题 + 明确的「收起」入口（build 6 面板无收起入口被投诉）
@@ -503,7 +650,7 @@ struct ContentView: View {
                     }
                 }
                 if camera.controlMode == .pro {
-                    chip("180°快门", selected: false) {
+                    chip("180°快门", selected: camera.is180Shutter) {
                         camera.apply180Shutter()
                     }
                 }
@@ -512,37 +659,71 @@ struct ContentView: View {
         .frame(width: width)
     }
 
-    // MARK: - 滤镜条：内置滤镜 + 导入的 .cube LUT
+    // MARK: - 滤镜条：内置滤镜 + 导入的 .cube LUT（长按自定义 LUT 可删除）
 
     private func filterRow(width: CGFloat) -> some View {
-        ScrollViewReader { proxy in
-            chipScroll(width: width) {
-                // 导入 LUT 放行首：35 个 chip 时放末尾根本够不到
-                chip("导入 LUT", selected: false) {
-                    showLUTImporter = true
-                }
-                ForEach(PhotoFilter.allCases) { filter in
-                    chip(filter.label,
-                         selected: camera.customLUT == nil && camera.filter == filter) {
-                        camera.setFilter(filter, lut: nil)
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollViewReader { proxy in
+                chipScroll(width: width) {
+                    // 导入 LUT 放行首：35 个 chip 时放末尾根本够不到
+                    chip("导入 LUT", selected: false) {
+                        showLUTImporter = true
                     }
-                    .id(filter.id)
-                }
-                ForEach(camera.availableLUTs) { lut in
-                    chip(lut.name, selected: camera.customLUT?.id == lut.id) {
-                        camera.setFilter(.none, lut: lut)
+                    ForEach(PhotoFilter.allCases) { filter in
+                        chip(filter.label,
+                             selected: camera.customLUT == nil && camera.filter == filter) {
+                            camera.setFilter(filter, lut: nil)
+                        }
+                        .id(filter.id)
                     }
-                    .id("lut-\(lut.id)")
+                    ForEach(camera.availableLUTs) { lut in
+                        chip(lut.name, selected: camera.customLUT?.id == lut.id) {
+                            camera.setFilter(.none, lut: lut)
+                        }
+                        .id("lut-\(lut.id)")
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                camera.deleteLUT(lut)
+                            } label: {
+                                Label("删除 LUT", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .onAppear {
+                    if let lut = camera.customLUT {
+                        proxy.scrollTo("lut-\(lut.id)", anchor: .center)
+                    } else {
+                        proxy.scrollTo(camera.filter.id, anchor: .center)
+                    }
                 }
             }
-            .onAppear {
-                if let lut = camera.customLUT {
-                    proxy.scrollTo("lut-\(lut.id)", anchor: .center)
-                } else {
-                    proxy.scrollTo(camera.filter.id, anchor: .center)
-                }
+            if camera.filter != .none || camera.customLUT != nil {
+                filterIntensityRow(width: width)
             }
         }
+    }
+
+    private func filterIntensityRow(width: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text("强度")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white.opacity(0.9))
+                .frame(width: 30, alignment: .leading)
+            ThinSlider(
+                value: Binding(
+                    get: { Double(camera.filterIntensity) },
+                    set: { camera.setFilterIntensity(Float($0)) }
+                ),
+                range: 0...1,
+                step: 0.05
+            )
+            Text("\(Int((camera.filterIntensity * 100).rounded()))%")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(.yellow)
+                .frame(width: 36, alignment: .trailing)
+        }
+        .frame(width: width, height: 24)
     }
 
     // MARK: - 间隔秒数（小 +/- 钮，不用巨型 Stepper）
@@ -582,30 +763,41 @@ struct ContentView: View {
 
     @ViewBuilder
     private var lensRow: some View {
-        if !camera.isFront, let cap = camera.capability, cap.backLenses.count > 1 {
-            HStack(spacing: 2) {
-                ForEach(cap.backLenses) { lens in
-                    Button {
-                        camera.selectLens(lens)
-                    } label: {
-                        Text(lens.label)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                            .frame(minWidth: 40)
-                            .frame(height: 24)
-                            .background(
-                                Capsule().fill(
-                                    camera.currentLensID == lens.id
-                                        ? Color.yellow : Color.clear))
-                            .foregroundColor(
-                                camera.currentLensID == lens.id ? .black : .white)
+        HStack(spacing: 6) {
+            if !camera.isFront, let cap = camera.capability, cap.backLenses.count > 1 {
+                HStack(spacing: 2) {
+                    ForEach(cap.backLenses) { lens in
+                        Button {
+                            camera.selectLens(lens)
+                        } label: {
+                            Text(lens.label)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .frame(minWidth: 40)
+                                .frame(height: 24)
+                                .background(
+                                    Capsule().fill(
+                                        camera.currentLensID == lens.id
+                                            ? Color.yellow : Color.clear))
+                                .foregroundColor(
+                                    camera.currentLensID == lens.id ? .black : .white)
+                        }
                     }
                 }
+                .padding(2)
+                .background(Color.black.opacity(0.4))
+                .clipShape(Capsule())
+                .frame(height: 28)
             }
-            .padding(2)
-            .background(Color.black.opacity(0.4))
-            .clipShape(Capsule())
-            .frame(height: 28)
+            if camera.zoomFactor > 1.05 {
+                Text(String(format: "%.1f×", camera.zoomFactor))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.yellow)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(Capsule())
+            }
         }
     }
 
@@ -928,9 +1120,9 @@ struct ContentView: View {
                         .fill(Color.red)
                         .frame(width: camera.isRecording ? 26 : 54,
                                height: camera.isRecording ? 26 : 54)
-                } else if isTimelapseMode && camera.isTimelapse {
+                } else if (isTimelapseMode && camera.isTimelapse) || camera.countdownRemaining > 0 {
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.red)
+                        .fill(camera.countdownRemaining > 0 ? Color.yellow : Color.red)
                         .frame(width: 26, height: 26)
                 } else {
                     Circle()
@@ -939,9 +1131,45 @@ struct ContentView: View {
                 }
             }
             .frame(width: 68, height: 68)
+            .animation(.easeInOut(duration: 0.14), value: camera.isRecording)
         }
-        .disabled(camera.isStacking)
-        .opacity(camera.isStacking ? 0.4 : 1)
+        .disabled(camera.isStacking || camera.isExportingVideo)
+        .opacity((camera.isStacking || camera.isExportingVideo) ? 0.4 : 1)
+    }
+
+    // MARK: - 能力画像与诊断弹层
+
+    private var diagnosticsSheet: some View {
+        NavigationStack {
+            List {
+                if let cap = camera.capability {
+                    Section("硬件能力画像（\(cap.tier.rawValue)）") {
+                        ForEach(Array(cap.summaryLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 13))
+                        }
+                    }
+                }
+                Section("实时诊断信息") {
+                    ForEach(Array(camera.diagnosticsLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                }
+            }
+            .navigationTitle("设备能力与诊断")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("刷新") { camera.refreshDiagnostics() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showDiagnostics = false }
+                }
+            }
+            .onAppear { camera.refreshDiagnostics() }
+        }
+        .preferredColorScheme(.dark)
     }
 
     // MARK: - 手势与弹层

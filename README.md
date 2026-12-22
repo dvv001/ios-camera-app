@@ -1,12 +1,12 @@
 # ProCamera for iOS
 
 由 Android 版 ProCamera（Kotlin + Camera2 分层骨架）移植而来的 iOS 版本：
-Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 8），
+Swift + SwiftUI + AVFoundation + CoreImage + CoreMotion + Vision + Metal + Photos，无第三方依赖。当前版本 2.1（build 9），
 最低系统 iOS 16。
 
-> **验证状态（诚实标注）：v2 尚未真机验证。** 本机无 Swift 工具链，
-> 代码靠静态自查 + GitHub Actions 编译把关；功能是否真能在 iPhone 12 上
-> 跑通，以文末验收清单逐项过真机为准，不要把「CI 编译过」当成「功能可用」。
+> **验证状态（诚实标注）：v2.1 尚未编译/真机验证。** 当前 Linux 环境无 Swift/Xcode 工具链，
+> 代码已做静态语法/括号/API 可用性与符号检查；请在 Mac 或 GitHub Actions（`xcodegen` + `xcodebuild`）
+> 编译后按文末验收清单逐项过真机。
 
 ## 架构对应关系
 
@@ -65,7 +65,22 @@ Swift + SwiftUI + AVFoundation，无第三方依赖。当前版本 2.0（build 8
 
 本地构建（有 Mac 时）：`brew install xcodegen && xcodegen generate` 后用 Xcode 打开。
 
-## 验收清单（真机，逐项打勾后才算 v2 可用）
+## 验收清单（真机，逐项打勾后才算可用）
+
+### build 9（v2.1）原生体验、稳定性与画质改进
+
+- [ ] RAW+HEIF 保存不再触发 Error 3300（DNG 改写临时文件 `fileURL:` 传入，`shouldMoveFile = false`）
+- [ ] 相簿归档无重复 `ProCamera` 相簿；保存失败弹层显示具体错误原因
+- [ ] 曝光包围在部分帧失败/超时兜底时仍按实际硬件 `bracketSettings` EV 档位归一化，高光过渡自然
+- [ ] 视频规格新增 `4K30` / `4K24`（按硬件实际支持出现）；Pro 模式 `180°快门` 激活时高亮
+- [ ] 滤镜/LUT 强度滑杆（0%–100%）实时生效，成片/视频导出/画廊另存与预览一致，照片保留 EXIF/GPS 且方向正确
+- [ ] 支持 Adobe `.cube` 的 `DOMAIN_MIN`/`DOMAIN_MAX`；长按已导入自定义 LUT 可删除
+- [ ] 电子水平仪（CoreMotion 独立监听，±1° 变黄+轻微震动）、定时自拍（关/3s/10s 倒计时可取消）
+- [ ] 录像中显示 `● 00:00` 实时计时；滤镜视频导出中显示进度横幅且防误触重入
+- [ ] 动画对焦框、快门黑闪与原生触觉反馈；直方图左右顶角显示死黑/过曝裁切指示点；峰值对焦改 Sobel 3×3
+- [ ] 设置面板标题栏显示能力等级徽章（如 `FULL`），点击可打开「设备能力与诊断」弹层
+- [ ] 画廊升级 `NavigationStack` + 原生 `ShareLink` + 分辨率/体积信息 + 放大后边界约束拖动 + LUT 与强度另存
+- [ ] 常用开关（网格/直方图/斑马纹/峰值/水平仪/定时/闪光/格式/视频规格/防抖/滤镜/强度）冷启动记忆
 
 ### build 8 顶部控件避开状态栏（2026-12-13，build 7 真机反馈后）
 

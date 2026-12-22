@@ -16,6 +16,8 @@ enum CapabilityTier: String {
 /// （iPhone 12 无 ProRes，这里也不设 ProRes 规格）。
 enum VideoSpec: String, CaseIterable, Identifiable {
     case uhd60 = "4K60"
+    case uhd30 = "4K30"
+    case uhd24 = "4K24"
     case dolby4k30 = "杜比4K30"
     case hd240 = "1080p240"
     case hd60 = "1080p60"
@@ -26,7 +28,7 @@ enum VideoSpec: String, CaseIterable, Identifiable {
 
     var width: Int32 {
         switch self {
-        case .uhd60, .dolby4k30:
+        case .uhd60, .uhd30, .uhd24, .dolby4k30:
             return 3840
         case .hd240, .hd60, .hd30:
             return 1920
@@ -35,7 +37,7 @@ enum VideoSpec: String, CaseIterable, Identifiable {
 
     var height: Int32 {
         switch self {
-        case .uhd60, .dolby4k30:
+        case .uhd60, .uhd30, .uhd24, .dolby4k30:
             return 2160
         case .hd240, .hd60, .hd30:
             return 1080
@@ -46,8 +48,10 @@ enum VideoSpec: String, CaseIterable, Identifiable {
         switch self {
         case .uhd60, .hd60:
             return 60
-        case .dolby4k30, .hd30:
+        case .uhd30, .dolby4k30, .hd30:
             return 30
+        case .uhd24:
+            return 24
         case .hd240:
             return 240
         }

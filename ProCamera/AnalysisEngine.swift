@@ -10,6 +10,10 @@ import UIKit
 struct FrameAnalysis {
     /// 64-bin luminance histogram, normalised so the tallest bin is 1.
     var histogram: [Float]
+    /// Fraction of pixels near black (luma <= 4 / 255).
+    var shadowClipRatio: Float = 0
+    /// Fraction of pixels clipped in highlights (luma >= 243 / 255).
+    var highlightClipRatio: Float = 0
     /// Red striped overlay marking clipped highlights (luminance > 0.95),
     /// sized to the downsampled analysis frame; nil when not requested.
     var zebra: UIImage?
@@ -26,11 +30,19 @@ enum AnalysisEngine {
     /// overlays share that size and are expected to be stretched by the UI.
     private static let targetWidth: CGFloat = 320
     private static let binCount = 64
-    private static let zebraThreshold: Float = 0.95
-    private static let peakingThreshold: Float = 0.12
+    private static let zebraLumaThreshold: Int = 242      // ~0.95 * 255
+    private static let shadowClipThreshold: Int = 4       // ~0.016 * 255
+    /// Sobel L1 magnitude threshold (|gx| + |gy| on 0...255 luma).
+    /// Equivalent to ~0.12 single-step gradient after 3x3 smoothing.
+    private static let peakingSobelThreshold: Int = 110
+
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)
 
     private static let context: CIContext = {
-        let options: [CIContextOption: Any] = [.cacheIntermediates: false]
+        let options: [CIContextOption: Any] = [
+            .cacheIntermediates: false,
+            .workingFormat: CIFormat.RGBA8
+        ]
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: options)
         }
@@ -39,9 +51,12 @@ enum AnalysisEngine {
 
     static func analyze(pixelBuffer: CVPixelBuffer, zebra: Bool, peaking: Bool) -> FrameAnalysis {
         let empty = FrameAnalysis(histogram: [Float](repeating: 0, count: binCount),
+                                  shadowClipRatio: 0,
+                                  highlightClipRatio: 0,
                                   zebra: nil,
                                   peaking: nil)
 
+        guard let colorSpace = sRGB else { return empty }
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent
         guard !extent.isInfinite, !extent.isEmpty else { return empty }
@@ -54,20 +69,18 @@ enum AnalysisEngine {
         let rect = scaled.extent.integral
         guard !rect.isEmpty,
               let cgImage = context.createCGImage(scaled, from: rect, format: .RGBA8,
-                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else {
+                                                  colorSpace: colorSpace) else {
             return empty
         }
 
         let width = cgImage.width
         let height = cgImage.height
-        guard width > 0, height > 0,
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            return empty
-        }
+        let pixelCount = width * height
+        guard width > 0, height > 0 else { return empty }
 
-        // Read pixels into a plain RGBA byte buffer once; everything below
-        // is a linear scan over arrays, no per-pixel object work.
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        // Render straight into a tight RGBA8 buffer once; all metrics and
+        // overlays below use fixed-point integer arithmetic.
+        var pixels = [UInt8](repeating: 0, count: pixelCount * 4)
         let drew = pixels.withUnsafeMutableBytes { buffer -> Bool in
             guard let base = buffer.baseAddress,
                   let ctx = CGContext(data: base,
@@ -85,73 +98,111 @@ enum AnalysisEngine {
         }
         guard drew else { return empty }
 
-        // Luminance (Rec. 709) for every pixel.
-        let pixelCount = width * height
-        var luminance = [Float](repeating: 0, count: pixelCount)
+        // Fixed-point Rec. 709 luminance: (54*R + 183*G + 19*B) >> 8 (0...255).
+        var luma = [UInt8](repeating: 0, count: pixelCount)
+        var rawBins = [Int](repeating: 0, count: binCount)
+        var shadowClipCount = 0
+        var highlightClipCount = 0
+
+        pixels.withUnsafeBufferPointer { src in
+            luma.withUnsafeMutableBufferPointer { dst in
+                for index in 0..<pixelCount {
+                    let offset = index &* 4
+                    let r = Int(src[offset])
+                    let g = Int(src[offset &+ 1])
+                    let b = Int(src[offset &+ 2])
+                    let y = (54 &* r &+ 183 &* g &+ 19 &* b) >> 8
+                    dst[index] = UInt8(y)
+                    rawBins[y >> 2] &+= 1
+                    if y <= shadowClipThreshold { shadowClipCount &+= 1 }
+                    if y >= zebraLumaThreshold { highlightClipCount &+= 1 }
+                }
+            }
+        }
+
+        let peak = rawBins.max() ?? 0
         var bins = [Float](repeating: 0, count: binCount)
-        pixels.withUnsafeBufferPointer { buffer in
-            for index in 0..<pixelCount {
-                let offset = index * 4
-                let r = Float(buffer[offset])
-                let g = Float(buffer[offset + 1])
-                let b = Float(buffer[offset + 2])
-                let value = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-                luminance[index] = value
-                let bin = min(binCount - 1, max(0, Int(value * Float(binCount))))
-                bins[bin] += 1
+        if peak > 0 {
+            let invPeak = 1.0 / Float(peak)
+            for index in 0..<binCount {
+                bins[index] = Float(rawBins[index]) * invPeak
             }
         }
-        if let peak = bins.max(), peak > 0 {
-            for index in bins.indices {
-                bins[index] /= peak
-            }
-        }
+        let invCount = 1.0 / Float(pixelCount)
+        let shadowRatio = Float(shadowClipCount) * invCount
+        let highlightRatio = Float(highlightClipCount) * invCount
 
-        var zebraImage: UIImage? = nil
+        var zebraImage: UIImage?
         if zebra {
-            // Diagonal red stripes over clipped highlights, transparent
-            // elsewhere. Premultiplied RGBA: channel value == alpha.
-            var overlay = [UInt8](repeating: 0, count: pixelCount * 4)
-            for y in 0..<height {
-                let row = y * width
-                for x in 0..<width {
-                    let index = row + x
-                    if luminance[index] > zebraThreshold && (x + y) % 8 < 4 {
-                        let offset = index * 4
-                        overlay[offset] = 190
-                        overlay[offset + 3] = 190
+            // Allocate Data directly to avoid an extra [UInt8] -> Data copy.
+            var overlayData = Data(count: pixelCount * 4)
+            overlayData.withUnsafeMutableBytes { rawBuf in
+                luma.withUnsafeBufferPointer { src in
+                    for y in 0..<height {
+                        let row = y &* width
+                        for x in 0..<width {
+                            let index = row &+ x
+                            if Int(src[index]) > zebraLumaThreshold && ((x &+ y) & 7) < 4 {
+                                let offset = index &* 4
+                                rawBuf[offset] = 210
+                                rawBuf[offset &+ 3] = 190
+                            }
+                        }
                     }
                 }
             }
-            zebraImage = makeImage(rgba: overlay, width: width, height: height)
+            zebraImage = makeImage(rgbaData: overlayData, width: width, height: height, colorSpace: colorSpace)
         }
 
-        var peakingImage: UIImage? = nil
-        if peaking && width > 1 && height > 1 {
-            // Simple forward gradient: max of right/down luminance steps.
-            var overlay = [UInt8](repeating: 0, count: pixelCount * 4)
-            for y in 0..<(height - 1) {
-                let row = y * width
-                for x in 0..<(width - 1) {
-                    let index = row + x
-                    let dx = abs(luminance[index + 1] - luminance[index])
-                    let dy = abs(luminance[index + width] - luminance[index])
-                    if max(dx, dy) > peakingThreshold {
-                        let offset = index * 4
-                        overlay[offset + 1] = 220
-                        overlay[offset + 3] = 220
+        var peakingImage: UIImage?
+        if peaking && width > 2 && height > 2 {
+            // Symmetric 3x3 Sobel edge detector (L1 norm |gx| + |gy|) for
+            // cleaner focus peaking edges with reduced diagonal bias.
+            var overlayData = Data(count: pixelCount * 4)
+            overlayData.withUnsafeMutableBytes { rawBuf in
+                luma.withUnsafeBufferPointer { src in
+                    for y in 1..<(height - 1) {
+                        let rowUp = (y &- 1) &* width
+                        let row = y &* width
+                        let rowDown = (y &+ 1) &* width
+                        for x in 1..<(width - 1) {
+                            let tl = Int(src[rowUp &+ x &- 1])
+                            let tc = Int(src[rowUp &+ x])
+                            let tr = Int(src[rowUp &+ x &+ 1])
+                            let ml = Int(src[row &+ x &- 1])
+                            let mr = Int(src[row &+ x &+ 1])
+                            let bl = Int(src[rowDown &+ x &- 1])
+                            let bc = Int(src[rowDown &+ x])
+                            let br = Int(src[rowDown &+ x &+ 1])
+
+                            let gx = (tr &+ 2 &* mr &+ br) &- (tl &+ 2 &* ml &+ bl)
+                            let gy = (bl &+ 2 &* bc &+ br) &- (tl &+ 2 &* tc &+ tr)
+                            if abs(gx) &+ abs(gy) > peakingSobelThreshold {
+                                let offset = (row &+ x) &* 4
+                                rawBuf[offset &+ 1] = 230
+                                rawBuf[offset &+ 3] = 220
+                            }
+                        }
                     }
                 }
             }
-            peakingImage = makeImage(rgba: overlay, width: width, height: height)
+            peakingImage = makeImage(rgbaData: overlayData, width: width, height: height, colorSpace: colorSpace)
         }
 
-        return FrameAnalysis(histogram: bins, zebra: zebraImage, peaking: peakingImage)
+        return FrameAnalysis(
+            histogram: bins,
+            shadowClipRatio: shadowRatio,
+            highlightClipRatio: highlightRatio,
+            zebra: zebraImage,
+            peaking: peakingImage
+        )
     }
 
-    private static func makeImage(rgba: [UInt8], width: Int, height: Int) -> UIImage? {
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let provider = CGDataProvider(data: Data(rgba) as CFData),
+    private static func makeImage(rgbaData: Data,
+                                  width: Int,
+                                  height: Int,
+                                  colorSpace: CGColorSpace) -> UIImage? {
+        guard let provider = CGDataProvider(data: rgbaData as CFData),
               let cgImage = CGImage(width: width,
                                     height: height,
                                     bitsPerComponent: 8,

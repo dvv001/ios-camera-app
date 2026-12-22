@@ -30,17 +30,17 @@ enum StackEngine {
     }()
 
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)
+    private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)
 
     // MARK: Stacking
 
-    /// Averages `datas` (JPEG/HEIC photo data) into one JPEG. A single
-    /// frame is returned untouched; undecodable frames are skipped.
+    /// Averages `datas` (JPEG/HEIC photo data) into Display P3 HEIF (fallback sRGB JPEG).
+    /// A single frame is returned untouched; undecodable frames are skipped.
     /// Frames that cannot be aligned are stacked unaligned.
     static func stackImages(_ datas: [Data]) -> Data? {
         guard let first = datas.first else { return nil }
         if datas.count == 1 { return first }
 
-        // 只保留首帧原始 Data（单帧/失败兜底），其余帧只留 CIImage 省内存
         var frames: [CIImage] = []
         frames.reserveCapacity(datas.count)
         for data in datas {
@@ -48,120 +48,53 @@ enum StackEngine {
                 frames.append(image)
             }
         }
-        guard let referenceImage = frames.first else { return nil }
-        if frames.count == 1 { return datas.first }
-
-        let referenceExtent = referenceImage.extent
-        let referenceSmall = smallCGImage(referenceImage)
-        let smallScale: CGFloat = referenceSmall.map {
-            referenceExtent.width / CGFloat($0.width)
-        } ?? 1
-
-        var accumulated = referenceImage
-        // 公共交集：对齐移出的边缘不参与平均，避免边缘变暗带
-        var common = referenceExtent
-        for frame in frames.dropFirst() {
-            autoreleasepool {
-                var aligned = frame
-                if let referenceSmall = referenceSmall,
-                   let targetSmall = smallCGImage(frame),
-                   let transform = alignmentTransform(reference: referenceSmall,
-                                                      target: targetSmall,
-                                                      scale: smallScale) {
-                    aligned = frame.transformed(by: transform)
-                }
-                common = common.intersection(aligned.extent)
-                aligned = aligned.cropped(to: referenceExtent)
-                if let sum = addition(accumulated, aligned) {
-                    accumulated = sum.cropped(to: referenceExtent)
-                }
-            }
-        }
-        // 交集太小（大位移）时退回全幅，避免裁掉大半画面
-        let cropRect = (common.width > referenceExtent.width * 0.5
-                        && common.height > referenceExtent.height * 0.5)
-            ? common.integral : referenceExtent
-        let averaged = scale(accumulated, by: CGFloat(1) / CGFloat(frames.count))
-            .cropped(to: cropRect)
-        guard let colorSpace = sRGB else { return nil }
-        return context.jpegRepresentation(of: averaged, colorSpace: colorSpace, options: [:])
+        guard frames.count >= 2 else { return first }
+        guard let averaged = alignAndAverage(frames) else { return first }
+        return encodeOutput(averaged)
     }
 
-    /// 曝光包围融合：三档 -2/0/+2 先按曝光量归一化到中间档
-    /// （线性域乘 2^-bias），对齐平均后用色调曲线软压高光，
-    /// 不是简单平均（简单平均约 1.75 倍亮度、高光更溢出）。
+    /// 曝光包围融合：按实际档位（clamp 后可能不是 -2/0/+2）在线性工作空间
+    /// 乘 2^-bias 归一化到中间档，对齐平均后转到 sRGB 曲线域做软压高光与阴影微提，
+    /// 再转回输出色彩空间（避免 CIToneCurve 直接作用在线性域导致高光硬折）。
     static func stackBracketImages(_ datas: [Data], biases actualBiases: [Float] = []) -> Data? {
         guard datas.count >= 2 else { return stackImages(datas) }
-        // 按实际档位归一化（clamp 后可能不是 -2/0/+2，失败档也不能错位）
         let biases: [Double] = actualBiases.isEmpty ? [-2, 0, 2] : actualBiases.map(Double.init)
+
         var frames: [CIImage] = []
+        frames.reserveCapacity(datas.count)
         for (index, data) in datas.enumerated() {
             guard let image = decode(data, maxDimension: maxStackDimension) else { continue }
             let bias = index < biases.count ? biases[index] : 0
-            frames.append(scale(image, by: CGFloat(pow(2.0, -bias))))
+            // 归一化到 EV=0 线性基准，同时保护极端值防 NaN/Inf
+            let factor = CGFloat(min(max(pow(2.0, -bias), 0.0625), 16.0))
+            frames.append(scale(image, by: factor))
         }
-        guard frames.count >= 2, let reference = frames.first else {
+        guard frames.count >= 2 else {
             return stackImages(datas)
         }
-        let referenceExtent = reference.extent
-        let referenceSmall = smallCGImage(reference)
-        let smallScale: CGFloat = referenceSmall.map {
-            referenceExtent.width / CGFloat($0.width)
-        } ?? 1
-        var accumulated = reference
-        var common = referenceExtent
-        for frame in frames.dropFirst() {
-            autoreleasepool {
-                var aligned = frame
-                if let referenceSmall = referenceSmall,
-                   let targetSmall = smallCGImage(frame),
-                   let transform = alignmentTransform(reference: referenceSmall,
-                                                      target: targetSmall,
-                                                      scale: smallScale) {
-                    aligned = frame.transformed(by: transform)
-                }
-                common = common.intersection(aligned.extent)
-                aligned = aligned.cropped(to: referenceExtent)
-                if let sum = addition(accumulated, aligned) {
-                    accumulated = sum.cropped(to: referenceExtent)
-                }
-            }
+        guard let averaged = alignAndAverage(frames) else {
+            return stackImages(datas)
         }
-        let cropRect = (common.width > referenceExtent.width * 0.5
-                        && common.height > referenceExtent.height * 0.5)
-            ? common.integral : referenceExtent
-        var averaged = scale(accumulated, by: CGFloat(1) / CGFloat(frames.count))
-            .cropped(to: cropRect)
-        // 软压高光：色调曲线把 >1 的线性高光平滑收回，避免硬裁白
-        if let curve = CIFilter(name: "CIToneCurve") {
-            curve.setValue(averaged, forKey: kCIInputImageKey)
-            curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
-            curve.setValue(CIVector(x: 0.25, y: 0.28), forKey: "inputPoint1")
-            curve.setValue(CIVector(x: 0.5, y: 0.52), forKey: "inputPoint2")
-            curve.setValue(CIVector(x: 0.75, y: 0.72), forKey: "inputPoint3")
-            curve.setValue(CIVector(x: 1, y: 0.92), forKey: "inputPoint4")
-            averaged = curve.outputImage?.cropped(to: cropRect) ?? averaged
-        }
-        guard let colorSpace = sRGB else { return nil }
-        return context.jpegRepresentation(of: averaged, colorSpace: colorSpace, options: [:])
+        let cropRect = averaged.extent
+        let toneMapped = applyBracketToneMap(to: averaged).cropped(to: cropRect)
+        return encodeOutput(toneMapped)
     }
 
     // MARK: RAW development
 
-    /// Develops RAW/DNG data with CIRAWFilter defaults into a JPEG.
+    /// Develops RAW/DNG data with CIRAWFilter defaults into Display P3 HEIF (fallback sRGB JPEG).
     static func developRAW(_ data: Data) -> Data? {
         guard let filter = CIRAWFilter(imageData: data),
               let output = filter.outputImage,
-              !output.extent.isInfinite, !output.extent.isEmpty,
-              let colorSpace = sRGB else {
+              !output.extent.isInfinite, !output.extent.isEmpty else {
             return nil
         }
-        return context.jpegRepresentation(of: output, colorSpace: colorSpace, options: [:])
+        return encodeOutput(output)
     }
 
     // MARK: Timelapse
 
-    /// Writes JPEG `frames` to an H.264 MP4 in the temporary directory at
+    /// Writes JPEG/HEIF `frames` to an H.264 MP4 in the temporary directory at
     /// `fps`. Frame size comes from the first frame (rounded down to even
     /// dimensions, as H.264 requires). `completion` is called exactly once
     /// with the file URL, or nil on failure; it may be called on a
@@ -188,10 +121,18 @@ enum StackEngine {
             return
         }
 
+        // 按分辨率估算合理码率（约 0.15 bits/pixel/frame，夹在 6–20 Mbps），
+        // 避免系统默认低码率造成延时视频明显涂抹
+        let estimatedBitrate = min(max(Int(Double(width * height) * Double(fps) * 0.15), 6_000_000), 20_000_000)
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
-            AVVideoHeightKey: height
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: estimatedBitrate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoExpectedSourceFrameRateKey: Int(fps)
+            ]
         ]
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
@@ -235,8 +176,6 @@ enum StackEngine {
                         return
                     }
 
-                    // Scale (stretching by at most the even-rounding) to
-                    // the video size and render straight into the buffer.
                     let extent = image.extent
                     let scaled = image.transformed(by: CGAffineTransform(
                         scaleX: CGFloat(width) / extent.width,
@@ -282,6 +221,81 @@ enum StackEngine {
                 }
             }
         }
+    }
+
+    // MARK: Shared alignment & averaging
+
+    /// Aligns all frames to `frames[0]` via Vision translational registration,
+    /// averages them in Core Image's linear working space, and crops to the
+    /// common overlap when displacement is reasonable.
+    private static func alignAndAverage(_ frames: [CIImage]) -> CIImage? {
+        guard let referenceImage = frames.first else { return nil }
+        let referenceExtent = referenceImage.extent
+        let referenceSmall = smallCGImage(referenceImage)
+        let smallScale: CGFloat = referenceSmall.map {
+            referenceExtent.width / CGFloat($0.width)
+        } ?? 1
+
+        var accumulated = referenceImage
+        var common = referenceExtent
+        for frame in frames.dropFirst() {
+            autoreleasepool {
+                var aligned = frame
+                if let referenceSmall = referenceSmall,
+                   let targetSmall = smallCGImage(frame),
+                   let transform = alignmentTransform(reference: referenceSmall,
+                                                      target: targetSmall,
+                                                      scale: smallScale) {
+                    aligned = frame.transformed(by: transform)
+                }
+                common = common.intersection(aligned.extent)
+                aligned = aligned.cropped(to: referenceExtent)
+                if let sum = addition(accumulated, aligned) {
+                    accumulated = sum.cropped(to: referenceExtent)
+                }
+            }
+        }
+        // 交集太小（大位移）时退回全幅，避免裁掉大半画面
+        let cropRect = (common.width > referenceExtent.width * 0.5
+                        && common.height > referenceExtent.height * 0.5)
+            ? common.integral : referenceExtent
+        return scale(accumulated, by: CGFloat(1) / CGFloat(frames.count))
+            .cropped(to: cropRect)
+    }
+
+    /// Converts linear merged HDR-like image into perceptual sRGB domain,
+    /// applies a smooth shadow-lift / highlight-rolloff tone curve, then
+    /// returns to linear working space.
+    private static func applyBracketToneMap(to linearImage: CIImage) -> CIImage {
+        var working = linearImage
+        if let toSRGB = CIFilter(name: "CILinearToSRGBToneCurve") {
+            toSRGB.setValue(working, forKey: kCIInputImageKey)
+            working = toSRGB.outputImage ?? working
+        }
+        if let curve = CIFilter(name: "CIToneCurve") {
+            curve.setValue(working, forKey: kCIInputImageKey)
+            curve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
+            curve.setValue(CIVector(x: 0.25, y: 0.29), forKey: "inputPoint1")
+            curve.setValue(CIVector(x: 0.50, y: 0.52), forKey: "inputPoint2")
+            curve.setValue(CIVector(x: 0.75, y: 0.73), forKey: "inputPoint3")
+            curve.setValue(CIVector(x: 1.0, y: 0.94), forKey: "inputPoint4")
+            working = curve.outputImage ?? working
+        }
+        if let toLinear = CIFilter(name: "CISRGBToneCurveToLinear") {
+            toLinear.setValue(working, forKey: kCIInputImageKey)
+            working = toLinear.outputImage ?? working
+        }
+        return working
+    }
+
+    private static func encodeOutput(_ image: CIImage) -> Data? {
+        if let p3 = displayP3,
+           let heif = context.heifRepresentation(of: image, format: .RGBA8,
+                                                 colorSpace: p3, options: [:]) {
+            return heif
+        }
+        guard let colorSpace = sRGB else { return nil }
+        return context.jpegRepresentation(of: image, colorSpace: colorSpace, options: [:])
     }
 
     // MARK: Helpers

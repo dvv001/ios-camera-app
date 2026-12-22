@@ -136,7 +136,7 @@ enum AnalysisEngine {
         if zebra {
             // Allocate Data directly to avoid an extra [UInt8] -> Data copy.
             var overlayData = Data(count: pixelCount * 4)
-            overlayData.withUnsafeMutableBytes { rawBuf in
+            overlayData.withUnsafeMutableBytes { (rawBuf: UnsafeMutableRawBufferPointer) in
                 luma.withUnsafeBufferPointer { src in
                     for y in 0..<height {
                         let row = y &* width
@@ -159,7 +159,7 @@ enum AnalysisEngine {
             // Symmetric 3x3 Sobel edge detector (L1 norm |gx| + |gy|) for
             // cleaner focus peaking edges with reduced diagonal bias.
             var overlayData = Data(count: pixelCount * 4)
-            overlayData.withUnsafeMutableBytes { rawBuf in
+            overlayData.withUnsafeMutableBytes { (rawBuf: UnsafeMutableRawBufferPointer) in
                 luma.withUnsafeBufferPointer { src in
                     for y in 1..<(height - 1) {
                         let rowUp = (y &- 1) &* width
